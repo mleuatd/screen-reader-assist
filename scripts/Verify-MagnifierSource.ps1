@@ -195,3 +195,30 @@ if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side dra
 # No C# WinForms GUI launch is performed by this test job.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
+
+# Source coordinates are physical desktop pixels, including negative origins.
+$sourceType = $viewer.Assembly.GetType('Win11Magnifier.MagnifierSourceGeometry', $true)
+$sourceAtPointer = $sourceType.GetMethod('AtPointer', $flags)
+$negative = [System.Drawing.Rectangle]::new(-1920, -120, 1920, 1080)
+$small = [System.Drawing.Rectangle]::new(1920, 0, 800, 600)
+foreach ($case in @(
+    @{ point=[System.Drawing.Point]::new(-960,420); bounds=$negative
+       view=[System.Drawing.Size]::new(800,600); zoom=2; scale=2
+       expected=[System.Drawing.Rectangle]::new(-1160,270,400,300) },
+    @{ point=[System.Drawing.Point]::new(-1920,-120); bounds=$negative
+       view=[System.Drawing.Size]::new(800,600); zoom=2; scale=2
+       expected=[System.Drawing.Rectangle]::new(-1920,-120,400,300) },
+    @{ point=[System.Drawing.Point]::new(-1,959); bounds=$negative
+       view=[System.Drawing.Size]::new(800,600); zoom=2; scale=2
+       expected=[System.Drawing.Rectangle]::new(-400,660,400,300) },
+    @{ point=[System.Drawing.Point]::new(2300,300); bounds=$small
+       view=[System.Drawing.Size]::new(1600,1200); zoom=1; scale=2
+       expected=$small }
+)) {
+    $arguments = [object[]]@($case.point, $case.bounds, $case.view, [single]$case.zoom, [single]0)
+    $sourceRect = $sourceAtPointer.Invoke($null, $arguments)
+    if ($sourceRect -ne $case.expected -or $arguments[4] -ne $case.scale) {
+        throw "Unexpected source at $($case.point): $sourceRect / $($arguments[4])x"
+    }
+}
+Write-Host 'PASS: centered source, negative monitor origins, both edges and minimum effective zoom.'
