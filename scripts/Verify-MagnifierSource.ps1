@@ -219,3 +219,20 @@ if($mouseSource -match 'bmp\.Save\(imageFile|ReadAllText\(resultFile' -or
     throw 'OCR must use memory and redirected process streams only'
 }
 Write-Host 'PASS: all-black detection, dark visible content, and memory-only OCR transport.'
+
+# Public subtitle text: no screen pixels needed, no duplicate readings or off-region probes.
+$regionRead=$compiled.GetMethod('ReadAccessibleRegion',[Reflection.BindingFlags]'Static,NonPublic')
+if(-not $regionRead){throw 'Missing region accessibility-text fallback'}
+$probe=[System.Func[System.Drawing.Point,System.Drawing.Rectangle,string]]{
+    param($point,$bounds)
+    if(-not $bounds.Contains($point)){throw 'Probe outside selection'}
+    if($point.Y -lt -180){return '一行目の字幕'}
+    if($point.Y -ge -180){return '二行目の字幕'}
+    return ''
+}
+$region=[Drawing.Rectangle]::new(-300,-240,300,120)
+$actual=[string]$regionRead.Invoke($null,@($region,$probe))
+if($actual -cne "一行目の字幕`n二行目の字幕"){throw 'Japanese subtitle order or deduplication failed'}
+$empty=[System.Func[System.Drawing.Point,System.Drawing.Rectangle,string]]{param($p,$b) return ''}
+if([string]$regionRead.Invoke($null,@($region,$empty)) -ne ''){throw 'Empty accessibility region must remain empty'}
+Write-Host 'PASS: public Japanese subtitle text, negative coordinates, duplicate suppression, empty region.'
