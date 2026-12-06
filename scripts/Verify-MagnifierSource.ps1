@@ -195,3 +195,60 @@ if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side dra
 # No C# WinForms GUI launch is performed by this test job.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
+
+# The rectangle alone is not a frame cache. At the taskbar/bottom-right an
+# unchanged clamped rectangle still needs native source submission and repaint.
+$frameType=$viewer.Assembly.GetType('Win11Magnifier.MagnifierFrameMath',$true)
+$canFollow=$frameType.GetMethod('CanFollow',$flags)
+$sourceRect=$frameType.GetMethod('SourceRect',$flags)
+$refresh=$frameType.GetMethod('Refresh',$flags)
+foreach($case in @(
+    @{f=$false;d=$false;s=$false;t=$false;e=$false;want=$true},
+    @{f=$false;d=$false;s=$true;t=$false;e=$true;want=$false},
+    @{f=$false;d=$false;s=$true;t=$true;e=$true;want=$true},
+    @{f=$false;d=$false;s=$true;t=$true;e=$false;want=$false},
+    @{f=$true;d=$false;s=$true;t=$true;e=$true;want=$false},
+    @{f=$false;d=$true;s=$false;t=$false;e=$true;want=$false}
+)){
+    $got=[bool]$canFollow.Invoke($null,@($case.f,$case.d,$case.s,$case.t,$case.e))
+    if($got -ne $case.want){throw 'Follow/hold/taskbar policy regression'}
+}
+$monitor=[Drawing.Rectangle]::new(-1920,0,1920,1080)
+$view=[Drawing.Size]::new(1200,800)
+$a=$sourceRect.Invoke($null,@([Drawing.Point]::new(-10,1068),$monitor,$view,[single]2))
+$b=$sourceRect.Invoke($null,@([Drawing.Point]::new(-1,1079),$monitor,$view,[single]2))
+foreach($rect in @($a,$b)){
+    if($rect.left -ne -600 -or $rect.top -ne 680 -or $rect.right -ne 0 -or $rect.bottom -ne 1080){
+        throw 'Bottom/right clamping or negative display coordinates changed'
+    }
+}
+# Exercise the production delegate path with identical rectangles and a
+# transient failed call. The next tick must still repaint.
+$script:frameSourceCalls=0
+$script:framePaintCalls=0
+$script:rejectFrame=$false
+$setType=$refresh.GetParameters()[2].ParameterType
+$paintType=$refresh.GetParameters()[3].ParameterType
+$set=[Management.Automation.LanguagePrimitives]::ConvertTo({
+    param($hwnd,$rect)
+    $script:frameSourceCalls++
+    return (-not $script:rejectFrame)
+},$setType)
+$paint=[Management.Automation.LanguagePrimitives]::ConvertTo({
+    param($hwnd,$rect,$erase)
+    if($rect -ne [IntPtr]::Zero -or -not $erase){throw 'Native repaint request mismatch'}
+    $script:framePaintCalls++
+    return $true
+},$paintType)
+for($i=0;$i -lt 25;$i++){
+    if(-not $refresh.Invoke($null,@([IntPtr]::new(1),$a,$set,$paint))){throw 'Stationary frame skipped'}
+}
+$script:rejectFrame=$true
+if($refresh.Invoke($null,@([IntPtr]::new(1),$b,$set,$paint))){throw 'Failed source treated as successful'}
+$script:rejectFrame=$false
+if(-not $refresh.Invoke($null,@([IntPtr]::new(1),$b,$set,$paint))){throw 'Next frame did not recover'}
+if($script:frameSourceCalls -ne 27 -or $script:framePaintCalls -ne 26){throw 'Identical/failed frame refresh count regression'}
+if($viewerSource -match 'EqualRect\(lastSource' -or $viewerSource -notmatch 'MagnifierFrameMath\.Refresh\(magHandle'){
+    throw 'Timer frame path has been disconnected or restored to rectangle-only gating'
+}
+Write-Host 'PASS: 25 stationary frames, taskbar edge/clamping, explicit hold, safe self-exclusion, transient recovery.'
