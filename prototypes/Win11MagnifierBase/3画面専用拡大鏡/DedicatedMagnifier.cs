@@ -68,6 +68,24 @@ namespace Win11Magnifier
         internal const int WS_CHILD = 0x40000000;
         internal const int WS_VISIBLE = 0x10000000;
         internal const int MS_SHOWMAGNIFIEDCURSOR = 0x0001;
+        internal const int MW_FILTERMODE_EXCLUDE = 0;
+
+        [DllImport("Magnification.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool MagSetWindowFilterList(IntPtr hwnd, int mode, int count, IntPtr[] windows);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr WindowFromPoint(Point point);
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern int GetClassName(IntPtr hwnd, StringBuilder name, int maxCount);
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct MagRect
@@ -148,6 +166,31 @@ namespace Win11Magnifier
         internal static string LastErrorMessage(string operation)
         {
             return operation + " (Win32 error: " + Marshal.GetLastWin32Error().ToString(CultureInfo.InvariantCulture) + ")";
+        }
+    }
+
+    internal static class MagnifierFrameMath
+    {
+        internal static bool CanFollow(bool frozen, bool dragging, bool sameMonitor, bool taskbar, bool hostExcluded)
+        {
+            return !frozen && !dragging && (!sameMonitor || (taskbar && hostExcluded));
+        }
+
+        internal static WinMagApi.MagRect SourceRect(Point point, Rectangle bounds, Size view, float scale)
+        {
+            int w = Math.Min(bounds.Width, Math.Max(1, (int)Math.Round(view.Width / scale)));
+            int h = Math.Min(bounds.Height, Math.Max(1, (int)Math.Round(view.Height / scale)));
+            int x = w >= bounds.Width ? bounds.Left : Math.Max(bounds.Left, Math.Min(point.X - w / 2, bounds.Right - w));
+            int y = h >= bounds.Height ? bounds.Top : Math.Max(bounds.Top, Math.Min(point.Y - h / 2, bounds.Bottom - h));
+            return new WinMagApi.MagRect(x, y, x + w, y + h);
+        }
+
+        // Position and pixels are independent: even an unchanged/clamped
+        // rectangle must be submitted and invalidated on every visible tick.
+        internal static bool Refresh(IntPtr hwnd, WinMagApi.MagRect rect,
+            Func<IntPtr, WinMagApi.MagRect, bool> setSource, Func<IntPtr, IntPtr, bool, bool> invalidate)
+        {
+            return setSource(hwnd, rect) && invalidate(hwnd, IntPtr.Zero, true);
         }
     }
 
@@ -600,7 +643,11 @@ namespace Win11Magnifier
         private bool updatingDisplays;
         private bool closing;
         private string savedDevice = "";
-        private WinMagApi.MagRect? lastSource;
+        private bool hostExcluded;
+        private bool trackingViewerTaskbar;
+        private int consecutiveRefreshFailures;
+        private static readonly Func<IntPtr, WinMagApi.MagRect, bool> SetSourceFrame = WinMagApi.MagSetWindowSource;
+        private static readonly Func<IntPtr, IntPtr, bool, bool> InvalidateFrame = WinMagApi.InvalidateRect;
         private Point? trackedPoint;
         private Rectangle trackedBounds = Rectangle.Empty;
         private string trackedDevice = "";
@@ -676,7 +723,6 @@ namespace Win11Magnifier
                 savedDevice = choice.Screen.DeviceName;
                 SaveSettings();
                 PutOnScreen(choice.Screen, true);
-                lastSource = null;
             };
             bar.Controls.Add(displaySelector);
 
@@ -903,7 +949,7 @@ namespace Win11Magnifier
             UpdateVoiceRateLabel();
 
             followTimer = new Timer();
-            followTimer.Interval = 40; // 25 checks/sec, only update source on change.
+            followTimer.Interval = 40; // 25 live frame requests/sec, even without mouse movement.
             followTimer.Tick += delegate { UpdateDrawer(Cursor.Position); TickFollow(); };
             voiceSyncTimer = new Timer();
             voiceSyncTimer.Interval = 350;
@@ -986,6 +1032,12 @@ namespace Win11Magnifier
                     Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 if (magHandle == IntPtr.Zero)
                     throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大描画領域を作成できませんでした"));
+
+                // Exclude our top-level host before allowing the taskbar on
+                // the viewer monitor to be followed. If unsupported, retain
+                // the original separate-monitor safety rule.
+                hostExcluded = WinMagApi.MagSetWindowFilterList(magHandle,
+                    WinMagApi.MW_FILTERMODE_EXCLUDE, 1, new IntPtr[] { Handle });
 
                 // Native Magnifier is a separate child HWND, so ordinary Panel
                 // MouseDown/MouseMove handlers would never receive its input.
@@ -1163,7 +1215,6 @@ namespace Win11Magnifier
                 FailAndStop(new InvalidOperationException(WinMagApi.LastErrorMessage("拡大画面のサイズを変更できませんでした")));
                 return;
             }
-            lastSource = null;
             TickFollow();
         }
 
@@ -1540,7 +1591,6 @@ namespace Win11Magnifier
                 }
             }
             if (persist) SaveSettings();
-            lastSource = null;
             TickFollow();
             return true;
         }
@@ -1554,6 +1604,18 @@ namespace Win11Magnifier
             appliedZoom = scale;
         }
 
+        private static bool IsTaskbarPoint(Point point)
+        {
+            IntPtr hit = WinMagApi.WindowFromPoint(point);
+            if (hit == IntPtr.Zero) return false;
+            IntPtr root = WinMagApi.GetAncestor(hit, 2); // GA_ROOT
+            if (root == IntPtr.Zero) root = hit;
+            StringBuilder name = new StringBuilder(128);
+            if (WinMagApi.GetClassName(root, name, name.Capacity) == 0) return false;
+            string windowClass = name.ToString();
+            return windowClass == "Shell_TrayWnd" || windowClass == "Shell_SecondaryTrayWnd";
+        }
+
         private void TickFollow()
         {
             if (closing || magHandle == IntPtr.Zero || WindowState == FormWindowState.Minimized) return;
@@ -1563,11 +1625,18 @@ namespace Win11Magnifier
                 Screen sourceScreen = Screen.FromPoint(mouse);
                 Screen viewingScreen = Screen.FromHandle(Handle);
                 bool inViewerScreen = sourceScreen.DeviceName == viewingScreen.DeviceName;
-                if (!frozen && !inViewerScreen && !(previewInput != null && previewInput.IsDragging))
+                bool dragging = previewInput != null && previewInput.IsDragging;
+                bool taskbar = inViewerScreen && hostExcluded && !Bounds.Contains(mouse) && IsTaskbarPoint(mouse);
+                // A window moved onto its previously tracked monitor cannot
+                // retain a normal source there (prevents a feedback loop).
+                if (trackedPoint.HasValue && trackedDevice == viewingScreen.DeviceName && !trackingViewerTaskbar)
+                    trackedPoint = null;
+                if (MagnifierFrameMath.CanFollow(frozen, dragging, inViewerScreen, taskbar, hostExcluded))
                 {
                     trackedPoint = mouse;
                     trackedBounds = sourceScreen.Bounds;
                     trackedDevice = sourceScreen.DeviceName;
+                    trackingViewerTaskbar = inViewerScreen && taskbar;
                 }
                 if (!trackedPoint.HasValue)
                 {
@@ -1580,6 +1649,7 @@ namespace Win11Magnifier
                         trackedPoint = new Point(s.Bounds.Left + s.Bounds.Width / 2,
                                                  s.Bounds.Top + s.Bounds.Height / 2);
                         trackedDevice = s.DeviceName;
+                        trackingViewerTaskbar = false;
                         break;
                     }
                 }
@@ -1599,24 +1669,23 @@ namespace Win11Magnifier
                                               (float)view.Height / Math.Max(1, bounds.Height));
                 float effectiveZoom = Math.Max(zoom, minimumToFit);
                 ApplyZoom(effectiveZoom);
-                int srcW = Math.Min(bounds.Width, Math.Max(1, (int)Math.Round(view.Width / effectiveZoom)));
-                int srcH = Math.Min(bounds.Height, Math.Max(1, (int)Math.Round(view.Height / effectiveZoom)));
-                int srcX = trackedPoint.Value.X - srcW / 2;
-                int srcY = trackedPoint.Value.Y - srcH / 2;
-
-                // Keep the source as far as possible inside its physical monitor,
-                // preventing sudden jumps or a feedback loop on the viewer display.
-                srcX = srcW >= bounds.Width ? bounds.Left : Math.Max(bounds.Left, Math.Min(srcX, bounds.Right - srcW));
-                srcY = srcH >= bounds.Height ? bounds.Top : Math.Max(bounds.Top, Math.Min(srcY, bounds.Bottom - srcH));
-
-                WinMagApi.MagRect rect = new WinMagApi.MagRect(srcX, srcY, srcX + srcW, srcY + srcH);
-                if (!lastSource.HasValue || !EqualRect(lastSource.Value, rect))
+                WinMagApi.MagRect rect = MagnifierFrameMath.SourceRect(trackedPoint.Value, bounds, view.Size, effectiveZoom);
+                // Never skip a frame merely because its rectangle is the same.
+                // At the bottom/right edges many pointer positions clamp to the
+                // same rectangle. A paused pointer still needs fresh pixels.
+                if (!MagnifierFrameMath.Refresh(magHandle, rect, SetSourceFrame, InvalidateFrame))
                 {
-                    if (!WinMagApi.MagSetWindowSource(magHandle, rect))
-                        throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大位置を更新できませんでした"));
-                    lastSource = rect;
+                    // The compositor can briefly reject a frame (e.g. shell
+                    // transitions). Do not permanently stop or show a modal
+                    // dialog. Retry on the next timer tick.
+                    if (consecutiveRefreshFailures < 25) consecutiveRefreshFailures++;
+                    if (consecutiveRefreshFailures == 25)
+                        UpdateState("拡大映像の更新を再試行しています。");
+                    return;
                 }
-                string status = frozen ? "追従停止中" : (inViewerScreen ? "表示位置を保持中" : "マウス追従中");
+                consecutiveRefreshFailures = 0;
+                string status = frozen ? "追従停止中・映像更新中" : (taskbar ? "タスクバー追従中" :
+                    (inViewerScreen ? "表示位置保持・映像更新中" : "マウス追従中"));
                 UpdateState(trackedDevice.Replace("\\\\.\\", "") +
                     " を" + effectiveZoom.ToString("0.##", CultureInfo.InvariantCulture) +
                     "倍で表示・" + status +
@@ -1624,11 +1693,6 @@ namespace Win11Magnifier
                     "。1回ドラッグ＝拡大±10％ポイント／48px。2回目を押し続けてドラッグ＝音声速度±1段階／48px。元画面へのクリック送信なし。");
             }
             catch (Exception e) { FailAndStop(e); }
-        }
-
-        private static bool EqualRect(WinMagApi.MagRect a, WinMagApi.MagRect b)
-        {
-            return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
         }
 
         private void UpdateState(string message)
@@ -1655,8 +1719,8 @@ namespace Win11Magnifier
             {
                 BeginInvoke((MethodInvoker)delegate {
                     if (closing || IsDisposed) return;
-                    lastSource = null;
                     trackedPoint = null;
+                    trackingViewerTaskbar = false;
                     trackedBounds = Rectangle.Empty;
                     trackedDevice = "";
                     try { ReloadDisplays(); ResizeMagnifier(); }
