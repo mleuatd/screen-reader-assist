@@ -5,6 +5,7 @@
 // the magnifier UI remains responsive and Windows OCR failures stay isolated.
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -286,10 +287,16 @@ namespace Win11Magnifier
                     if (String.IsNullOrWhiteSpace(text))
                     {
                         text = RunLocalOcr(clip, out unavailable);
-                        if (unavailable)
+                        if (isRegion && String.IsNullOrWhiteSpace(text))
                         {
-                            Point center = new Point(clip.Left + clip.Width / 2, clip.Top + clip.Height / 2);
-                            text = TryReadAccessibleText(isRegion ? center : point);
+                            // Public accessibility text is independent of image capture.
+                            // Never change protected playback or capture restrictions.
+                            text = ReadAccessibleRegion(clip, ReadVisibleTextAt);
+                            if (!String.IsNullOrWhiteSpace(text)) unavailable = false;
+                        }
+                        else if (unavailable)
+                        {
+                            text = TryReadAccessibleText(point);
                             unavailable = String.IsNullOrWhiteSpace(text);
                         }
                     }
@@ -365,6 +372,79 @@ namespace Win11Magnifier
                 }
             }
             catch (Exception) { } // UIA can fail on protected/hung application
+            return "";
+        }
+
+        // Probe a bounded grid inside the user's selected rectangle. This is
+        // ordinary Windows UI Automation, not an alternative video frame source.
+        // Row-major order retains top-to-bottom reading of horizontal captions.
+        internal static string ReadAccessibleRegion(Rectangle clip, Func<Point, Rectangle, string> reader)
+        {
+            if (clip.Width <= 0 || clip.Height <= 0 || reader == null) return "";
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var points = new HashSet<Point>();
+            var lines = new List<string>();
+            var clock = Stopwatch.StartNew();
+            for (int y = 0; y < 3; y++)
+            {
+                for (int x = 0; x < 5; x++)
+                {
+                    if (clock.ElapsedMilliseconds >= 750 || lines.Count >= 8)
+                        return String.Join("\n", lines.ToArray());
+                    Point sample = new Point(clip.Left + (int)((long)clip.Width * (2 * x + 1) / 10),
+                                             clip.Top + (int)((long)clip.Height * (2 * y + 1) / 6));
+                    if (!points.Add(sample)) continue;
+                    string value;
+                    try { value = reader(sample, clip); }
+                    catch (Exception) { continue; }
+                    if (String.IsNullOrWhiteSpace(value)) continue;
+                    value = value.Trim();
+                    if (seen.Add(value)) lines.Add(value);
+                }
+            }
+            return String.Join("\n", lines.ToArray());
+        }
+
+        private static string ReadVisibleTextAt(Point at, Rectangle clip)
+        {
+            System.Windows.Point location = new System.Windows.Point(at.X, at.Y);
+            System.Windows.Rect selected = new System.Windows.Rect(clip.X, clip.Y, clip.Width, clip.Height);
+            AutomationElement el = AutomationElement.FromPoint(location);
+            for (int depth = 0; depth < 3 && el != null; depth++)
+            {
+                // Only public, onscreen, non-password text; never titles or
+                // generic accessible names of playback buttons/containers.
+                if (el.Current.IsPassword) return "";
+                if (!el.Current.IsOffscreen)
+                {
+                    object pattern;
+                    if (el.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+                    {
+                        TextPattern text = pattern as TextPattern;
+                        if (text != null)
+                        {
+                            TextPatternRange range = text.RangeFromPoint(location);
+                            range.ExpandToEnclosingUnit(TextUnit.Line);
+                            foreach (System.Windows.Rect bounds in range.GetBoundingRectangles())
+                            {
+                                if (bounds.Contains(location) && selected.IntersectsWith(bounds))
+                                {
+                                    string value = range.GetText(320).Trim();
+                                    if (value.Length > 0) return value;
+                                }
+                            }
+                        }
+                    }
+                    if (el.Current.ControlType == ControlType.Text &&
+                        el.Current.BoundingRectangle.Contains(location) &&
+                        selected.IntersectsWith(el.Current.BoundingRectangle))
+                    {
+                        string value = (el.Current.Name ?? "").Trim();
+                        if (value.Length > 0) return value.Length > 320 ? value.Substring(0, 320) : value;
+                    }
+                }
+                el = TreeWalker.ControlViewWalker.GetParent(el);
+            }
             return "";
         }
 
