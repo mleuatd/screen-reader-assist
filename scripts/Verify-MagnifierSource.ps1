@@ -195,3 +195,44 @@ if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side dra
 # No C# WinForms GUI launch is performed by this test job.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
+
+# A dark manga page is not the same thing as an unavailable all-black capture.
+$blackCheck=$compiled.GetMethod('IsBlackFrame',[Reflection.BindingFlags]'Static,NonPublic')
+if(-not $blackCheck){throw 'Missing black-frame detection'}
+$img=New-Object Drawing.Bitmap(320,240,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+try {
+    $g=[Drawing.Graphics]::FromImage($img)
+    try {$g.Clear([Drawing.Color]::Black)}finally{$g.Dispose()}
+    if(-not [bool]$blackCheck.Invoke($null,@($img))){throw 'Black capture not detected'}
+    $img.SetPixel(319,239,[Drawing.Color]::White)
+    if([bool]$blackCheck.Invoke($null,@($img))){throw 'Sparse white text incorrectly considered black'}
+    $img.SetPixel(319,239,[Drawing.Color]::Black)
+    $img.SetPixel(1,1,[Drawing.Color]::FromArgb(4,0,0))
+    if([bool]$blackCheck.Invoke($null,@($img))){throw 'Dark visible content incorrectly considered black'}
+}finally{$img.Dispose()}
+$workerPath=Join-Path (Split-Path -Parent $mouse) 'RecognizeSelection.ps1'
+$workerSource=[IO.File]::ReadAllText($workerPath)
+if($mouseSource -match 'bmp\.Save\(imageFile|ReadAllText\(resultFile' -or
+   $workerSource -match 'WriteAllText|OpenRead\(' -or
+   $workerSource -notmatch '\[Console\]::In\.ReadToEnd\(' -or
+   $mouseSource -notmatch 'RedirectStandardInput = true'){
+    throw 'OCR must use memory and redirected process streams only'
+}
+Write-Host 'PASS: all-black detection, dark visible content, and memory-only OCR transport.'
+
+# Public subtitle text: no screen pixels needed, no duplicate readings or off-region probes.
+$regionRead=$compiled.GetMethod('ReadAccessibleRegion',[Reflection.BindingFlags]'Static,NonPublic')
+if(-not $regionRead){throw 'Missing region accessibility-text fallback'}
+$probe=[System.Func[System.Drawing.Point,System.Drawing.Rectangle,string]]{
+    param($point,$bounds)
+    if(-not $bounds.Contains($point)){throw 'Probe outside selection'}
+    if($point.Y -lt -180){return '一行目の字幕'}
+    if($point.Y -ge -180){return '二行目の字幕'}
+    return ''
+}
+$region=[Drawing.Rectangle]::new(-300,-240,300,120)
+$actual=[string]$regionRead.Invoke($null,@($region,$probe))
+if($actual -cne "一行目の字幕`n二行目の字幕"){throw 'Japanese subtitle order or deduplication failed'}
+$empty=[System.Func[System.Drawing.Point,System.Drawing.Rectangle,string]]{param($p,$b) return ''}
+if([string]$regionRead.Invoke($null,@($region,$empty)) -ne ''){throw 'Empty accessibility region must remain empty'}
+Write-Host 'PASS: public Japanese subtitle text, negative coordinates, duplicate suppression, empty region.'
