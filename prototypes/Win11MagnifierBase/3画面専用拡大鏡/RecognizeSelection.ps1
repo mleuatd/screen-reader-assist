@@ -1,12 +1,9 @@
 ﻿# Windows PowerShell 5.1 only. Offline Japanese OCR using Windows.Media.Ocr.
-# Receives a temporary screen-capture PNG and writes UTF-8 OCR text.
-# No cloud connection, clipboard access, or third-party engine required.
-param(
-    [Parameter(Mandatory=$true)][string]$ImagePath,
-    [Parameter(Mandatory=$true)][string]$TextPath,
-    [Parameter(Mandatory=$true)][string]$ErrorPath
-)
+# Input: Base64 PNG over stdin. Output: UTF-8 text over stdout.
+# No image or transcription files, cloud connections or clipboard access.
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding=[Text.Encoding]::UTF8
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
@@ -32,7 +29,10 @@ try {
         $method = $awaiter.MakeGenericMethod($ResultType)
         $method.Invoke($null, @($AsyncOperation)).GetResult()
     }
-    $stream = [IO.File]::OpenRead($ImagePath)
+    $inputData=[Console]::In.ReadToEnd()
+    if([string]::IsNullOrWhiteSpace($inputData)){throw 'OCRの画像がありません。'}
+    $bytes=[Convert]::FromBase64String($inputData)
+    $stream = [IO.MemoryStream]::new($bytes,$false)
     $random = $null
     $bitmap = $null
     try {
@@ -41,16 +41,17 @@ try {
         $bitmap = AwaitWinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $result = AwaitWinRT ($ocr.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
         $text = (($result.Lines | ForEach-Object { $_.Text }) -join "`n").Trim()
-        [IO.File]::WriteAllText($TextPath, $text, [Text.UTF8Encoding]::new($false))
+        [Console]::Out.Write($text)
     }
     finally {
         if ($null -ne $bitmap) { $bitmap.Dispose() }
         if ($null -ne $random) { $random.Dispose() }
         if ($null -ne $stream) { $stream.Dispose() }
+        [Array]::Clear($bytes,0,$bytes.Length)
     }
     exit 0
 }
 catch {
-    try { [IO.File]::WriteAllText($ErrorPath, $_.Exception.Message, [Text.UTF8Encoding]::new($false)) } catch {}
+    [Console]::Error.Write($_.Exception.Message)
     exit 1
 }
