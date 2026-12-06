@@ -195,3 +195,27 @@ if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side dra
 # No C# WinForms GUI launch is performed by this test job.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
+
+# A dark manga page is not the same thing as an unavailable all-black capture.
+$blackCheck=$compiled.GetMethod('IsBlackFrame',[Reflection.BindingFlags]'Static,NonPublic')
+if(-not $blackCheck){throw 'Missing black-frame detection'}
+$img=New-Object Drawing.Bitmap(320,240,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+try {
+    $g=[Drawing.Graphics]::FromImage($img)
+    try {$g.Clear([Drawing.Color]::Black)}finally{$g.Dispose()}
+    if(-not [bool]$blackCheck.Invoke($null,@($img))){throw 'Black capture not detected'}
+    $img.SetPixel(319,239,[Drawing.Color]::White)
+    if([bool]$blackCheck.Invoke($null,@($img))){throw 'Sparse white text incorrectly considered black'}
+    $img.SetPixel(319,239,[Drawing.Color]::Black)
+    $img.SetPixel(1,1,[Drawing.Color]::FromArgb(4,0,0))
+    if([bool]$blackCheck.Invoke($null,@($img))){throw 'Dark visible content incorrectly considered black'}
+}finally{$img.Dispose()}
+$workerPath=Join-Path (Split-Path -Parent $mouse) 'RecognizeSelection.ps1'
+$workerSource=[IO.File]::ReadAllText($workerPath)
+if($mouseSource -match 'bmp\.Save\(imageFile|ReadAllText\(resultFile' -or
+   $workerSource -match 'WriteAllText|OpenRead\(' -or
+   $workerSource -notmatch '\[Console\]::In\.ReadToEnd\(' -or
+   $mouseSource -notmatch 'RedirectStandardInput = true'){
+    throw 'OCR must use memory and redirected process streams only'
+}
+Write-Host 'PASS: all-black detection, dark visible content, and memory-only OCR transport.'
