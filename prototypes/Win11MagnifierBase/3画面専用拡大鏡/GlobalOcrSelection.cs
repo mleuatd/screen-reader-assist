@@ -5,9 +5,12 @@
 // the magnifier UI remains responsive and Windows OCR failures stay isolated.
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Threading.Tasks;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -277,10 +280,26 @@ namespace Win11Magnifier
             {
                 string text = "";
                 string error = "";
+                bool unavailable = false;
                 try
                 {
                     if (!isRegion) text = TryReadAccessibleText(point);
-                    if (String.IsNullOrWhiteSpace(text)) text = RunLocalOcr(clip);
+                    if (String.IsNullOrWhiteSpace(text))
+                    {
+                        text = RunLocalOcr(clip, out unavailable);
+                        if (isRegion && String.IsNullOrWhiteSpace(text))
+                        {
+                            // Public accessibility text is independent of image capture.
+                            // Never change protected playback or capture restrictions.
+                            text = ReadAccessibleRegion(clip, ReadVisibleTextAt);
+                            if (!String.IsNullOrWhiteSpace(text)) unavailable = false;
+                        }
+                        else if (unavailable)
+                        {
+                            text = TryReadAccessibleText(point);
+                            unavailable = String.IsNullOrWhiteSpace(text);
+                        }
+                    }
                 }
                 catch (Exception ex) { error = ex.Message; }
                 try
@@ -291,6 +310,12 @@ namespace Win11Magnifier
                             busy = false;
                             if (disposed || owner.IsDisposed) return;
                             if (error.Length > 0) owner.ReportOcrStatus("OCR処理のエラー: " + error);
+                            else if (unavailable)
+                            {
+                                const string message = "選択範囲が黒一色で取得できません。映像保護または画面取得制限の可能性があります。";
+                                owner.SpeakRecognizedText(message);
+                                owner.ReportOcrStatus(message);
+                            }
                             else owner.SpeakRecognizedText(text);
                         });
                 }
@@ -338,6 +363,11 @@ namespace Win11Magnifier
                             if (content.Length > 0) return content.Length > 320 ? content.Substring(0, 320) : content;
                         }
                     }
+                    if (depth == 0 && el.Current.ControlType == ControlType.Text)
+                    {
+                        string name = (el.Current.Name ?? "").Trim();
+                        if (name.Length > 0) return name.Length > 320 ? name.Substring(0, 320) : name;
+                    }
                     el = TreeWalker.ControlViewWalker.GetParent(el);
                 }
             }
@@ -345,29 +375,154 @@ namespace Win11Magnifier
             return "";
         }
 
-        private static string RunLocalOcr(Rectangle clip)
+        // Probe a bounded grid inside the user's selected rectangle. This is
+        // ordinary Windows UI Automation, not an alternative video frame source.
+        // Row-major order retains top-to-bottom reading of horizontal captions.
+        internal static string ReadAccessibleRegion(Rectangle clip, Func<Point, Rectangle, string> reader)
         {
-            Stopwatch timing=Stopwatch.StartNew();
-            long screenshotMs=0, pngMs=0, workerMs=0;
-            string dir = Path.Combine(Path.GetTempPath(), "Win11MagnifierOcr");
-            Directory.CreateDirectory(dir);
-            string id = Guid.NewGuid().ToString("N");
-            string imageFile = Path.Combine(dir, id + ".png");
-            string resultFile = Path.Combine(dir, id + ".txt");
-            string errorFile = Path.Combine(dir, id + ".error.txt");
+            if (clip.Width <= 0 || clip.Height <= 0 || reader == null) return "";
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var points = new HashSet<Point>();
+            var lines = new List<string>();
+            var clock = Stopwatch.StartNew();
+            for (int y = 0; y < 3; y++)
+            {
+                for (int x = 0; x < 5; x++)
+                {
+                    if (clock.ElapsedMilliseconds >= 750 || lines.Count >= 8)
+                        return String.Join("\n", lines.ToArray());
+                    Point sample = new Point(clip.Left + (int)((long)clip.Width * (2 * x + 1) / 10),
+                                             clip.Top + (int)((long)clip.Height * (2 * y + 1) / 6));
+                    if (!points.Add(sample)) continue;
+                    string value;
+                    try { value = reader(sample, clip); }
+                    catch (Exception) { continue; }
+                    if (String.IsNullOrWhiteSpace(value)) continue;
+                    value = value.Trim();
+                    if (seen.Add(value)) lines.Add(value);
+                }
+            }
+            return String.Join("\n", lines.ToArray());
+        }
+
+        private static string ReadVisibleTextAt(Point at, Rectangle clip)
+        {
+            System.Windows.Point location = new System.Windows.Point(at.X, at.Y);
+            System.Windows.Rect selected = new System.Windows.Rect(clip.X, clip.Y, clip.Width, clip.Height);
+            AutomationElement el = AutomationElement.FromPoint(location);
+            for (int depth = 0; depth < 3 && el != null; depth++)
+            {
+                // Only public, onscreen, non-password text; never titles or
+                // generic accessible names of playback buttons/containers.
+                if (el.Current.IsPassword) return "";
+                if (!el.Current.IsOffscreen)
+                {
+                    object pattern;
+                    if (el.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+                    {
+                        TextPattern text = pattern as TextPattern;
+                        if (text != null)
+                        {
+                            TextPatternRange range = text.RangeFromPoint(location);
+                            range.ExpandToEnclosingUnit(TextUnit.Line);
+                            foreach (System.Windows.Rect bounds in range.GetBoundingRectangles())
+                            {
+                                if (bounds.Contains(location) && selected.IntersectsWith(bounds))
+                                {
+                                    string value = range.GetText(320).Trim();
+                                    if (value.Length > 0) return value;
+                                }
+                            }
+                        }
+                    }
+                    if (el.Current.ControlType == ControlType.Text &&
+                        el.Current.BoundingRectangle.Contains(location) &&
+                        selected.IntersectsWith(el.Current.BoundingRectangle))
+                    {
+                        string value = (el.Current.Name ?? "").Trim();
+                        if (value.Length > 0) return value.Length > 320 ? value.Substring(0, 320) : value;
+                    }
+                }
+                el = TreeWalker.ControlViewWalker.GetParent(el);
+            }
+            return "";
+        }
+
+        // Test all pixels, not a handful of sample points: small white text on a
+        // genuinely black background must never be mistaken for a masked frame.
+        internal static bool IsBlackFrame(Bitmap bmp)
+        {
+            Rectangle area = new Rectangle(Point.Empty, bmp.Size);
+            BitmapData bits = bmp.LockBits(area, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
             try
             {
-                // Reading the screen only after the selection overlay is hidden.
-                using (Bitmap bmp = new Bitmap(clip.Width, clip.Height))
+                byte[] row = new byte[bmp.Width * 4];
+                for (int y = 0; y < bmp.Height; y++)
+                {
+                    Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), row, 0, row.Length);
+                    for (int x = 0; x < row.Length; x += 4)
+                        if (row[x] > 3 || row[x + 1] > 3 || row[x + 2] > 3) return false;
+                }
+                return true;
+            }
+            finally { bmp.UnlockBits(bits); }
+        }
+
+        // Standard compositor-aware GDI capture of ordinary layered windows.
+        // This does not disable or bypass protected-content masking.
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+        [DllImport("gdi32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h,
+            IntPtr src, int sx, int sy, uint rop);
+
+        private static bool TryCopyLayered(Bitmap bmp, Rectangle clip)
+        {
+            IntPtr desktop = GetDC(IntPtr.Zero);
+            if (desktop == IntPtr.Zero) return false;
+            try
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    IntPtr dc = g.GetHdc();
+                    try { return BitBlt(dc, 0, 0, clip.Width, clip.Height, desktop, clip.Left, clip.Top, 0x40CC0020u); }
+                    finally { g.ReleaseHdc(dc); }
+                }
+            }
+            finally { ReleaseDC(IntPtr.Zero, desktop); }
+        }
+
+        private static string RunLocalOcr(Rectangle clip, out bool unavailable)
+        {
+            unavailable = false;
+            Stopwatch timing=Stopwatch.StartNew();
+            long screenshotMs=0, pngMs=0, workerMs=0;
+            try
+            {
+                byte[] encoded;
+                using (Bitmap bmp = new Bitmap(clip.Width, clip.Height, PixelFormat.Format32bppArgb))
                 {
                     using (Graphics graphics = Graphics.FromImage(bmp))
                         graphics.CopyFromScreen(clip.Left, clip.Top, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
+                    if (IsBlackFrame(bmp))
+                    {
+                        // Retry ordinary layered composition only; OS restrictions remain in force.
+                        if (!TryCopyLayered(bmp, clip) || IsBlackFrame(bmp))
+                        {
+                            unavailable = true;
+                            screenshotMs = timing.ElapsedMilliseconds;
+                            return "";
+                        }
+                    }
                     screenshotMs=timing.ElapsedMilliseconds;
-                    bmp.Save(imageFile, System.Drawing.Imaging.ImageFormat.Png);
+                    using (MemoryStream memory = new MemoryStream())
+                    {
+                        bmp.Save(memory, ImageFormat.Png);
+                        encoded = memory.ToArray();
+                    }
                     pngMs=timing.ElapsedMilliseconds-screenshotMs;
                 }
-                // AppDomain.BaseDirectory for PowerShell normally points to its
-                // system directory, NOT the bundled magnifier directory.
                 string bundleDirectory = Environment.GetEnvironmentVariable("SRA_MAGNIFIER_DIRECTORY");
                 string script = String.IsNullOrEmpty(bundleDirectory) ? "" :
                     Path.Combine(bundleDirectory, "RecognizeSelection.ps1");
@@ -381,37 +536,45 @@ namespace Win11Magnifier
                 string powershell = Path.Combine(systemFolder, @"WindowsPowerShell\v1.0\powershell.exe");
                 ProcessStartInfo start = new ProcessStartInfo();
                 start.FileName = powershell;
-                start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File " + Quote(script)
-                    + " -ImagePath " + Quote(imageFile) + " -TextPath " + Quote(resultFile)
-                    + " -ErrorPath " + Quote(errorFile);
+                start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File " + Quote(script);
                 start.WorkingDirectory = Path.GetDirectoryName(script);
                 start.UseShellExecute = false;
                 start.CreateNoWindow = true;
                 start.WindowStyle = ProcessWindowStyle.Hidden;
+                start.RedirectStandardInput = true;
+                start.RedirectStandardOutput = true;
+                start.RedirectStandardError = true;
+                start.StandardOutputEncoding = Encoding.UTF8;
+                start.StandardErrorEncoding = Encoding.UTF8;
                 long workerStart=timing.ElapsedMilliseconds;
                 using (Process p = Process.Start(start))
                 {
+                    // Drain both streams concurrently; worker input is ASCII Base64.
+                    // The image and transcription stay in process memory and anonymous pipes.
+                    Task<string> output = p.StandardOutput.ReadToEndAsync();
+                    Task<string> errors = p.StandardError.ReadToEndAsync();
+                    Task input = Task.Factory.StartNew(delegate
+                    {
+                        try { p.StandardInput.Write(Convert.ToBase64String(encoded)); }
+                        finally { p.StandardInput.Close(); }
+                    });
                     if (!p.WaitForExit(18000))
                     {
                         try { p.Kill(); } catch { }
                         throw new TimeoutException("OCRが18秒以内に完了しなかったため停止しました。");
                     }
+                    if (!Task.WaitAll(new Task[] { input, output, errors }, 2000))
+                        throw new TimeoutException("OCRの入出力が完了しませんでした。");
+                    workerMs=timing.ElapsedMilliseconds-workerStart;
                     if (p.ExitCode != 0)
                     {
-                        string message = File.Exists(errorFile) ? File.ReadAllText(errorFile, Encoding.UTF8) : "OCRの実行に失敗しました。";
-                        throw new InvalidOperationException(message.Trim());
+                        string message = errors.Result.Trim();
+                        throw new InvalidOperationException(message.Length == 0 ? "OCRの実行に失敗しました。" : message);
                     }
+                    return output.Result.Trim();
                 }
-                workerMs=timing.ElapsedMilliseconds-workerStart;
-                return File.Exists(resultFile) ? File.ReadAllText(resultFile, Encoding.UTF8) : "";
             }
-            finally
-            {
-                RecordOcrPerformance(screenshotMs,pngMs,workerMs,timing.ElapsedMilliseconds);
-                try { if (File.Exists(imageFile)) File.Delete(imageFile); } catch { }
-                try { if (File.Exists(resultFile)) File.Delete(resultFile); } catch { }
-                try { if (File.Exists(errorFile)) File.Delete(errorFile); } catch { }
-            }
+            finally { RecordOcrPerformance(screenshotMs,pngMs,workerMs,timing.ElapsedMilliseconds); }
         }
 
         private static void RecordOcrPerformance(long capture,long encode,long worker,long total)

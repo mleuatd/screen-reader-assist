@@ -41,6 +41,7 @@ internal static class Program
                 return;
             }
             DiagnosticLog.Info("起動","単一起動確認成功。設定と音声エンジンを初期化します。");
+            using var dictation = new HoldDictation();
             Application.Run(new MainForm());
             DiagnosticLog.Info("終了","メッセージループを終了しました。");
         }

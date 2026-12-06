@@ -46,6 +46,7 @@ echo Required component missing. Please extract the entire ZIP before starting.
 pause
 exit /b 1
 '@
+[IO.File]::WriteAllText((Join-Path $publish 'dictation-integrated.txt'),'1')
 $ascii=[Text.Encoding]::ASCII
 $normalized=$launcher.Replace("`r`n","`n").Replace("`r","`n")
 [IO.File]::WriteAllText((Join-Path $publish '拡大鏡実行.bat'),$normalized.Replace("`n","`r`n"),$ascii)
