@@ -58,6 +58,11 @@ jobs:
           }
           if ($code -ne 0) { throw "日本語OCRテスト失敗（終了コード：$code）" }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### 日本語OCR：日本語文字でのスモークテスト成功'
+      - name: Windows PowerShell 5.1 で3画面拡大鏡のC#ソースをコンパイル検証
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\Verify-MagnifierSource.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Three-monitor magnifier build failed' }
       - name: Publish portable zip input
         run: dotnet publish src/ScreenReaderAssist/ScreenReaderAssist.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
       - name: 同梱型の日本語高精度OCRモデルを公式配布元からビルド時に取得
@@ -85,11 +90,6 @@ jobs:
           if (-not (Test-Path 'publish/ScreenReaderAssist.exe')) { throw 'Missing portable EXE' }
           if (-not (Test-Path 'publish/settings.ini')) { throw 'Missing portable INI' }
           if (-not (Test-Path 'publish/ResetScreen.cmd')) { throw 'Missing emergency display repair' }
-      - name: Windows PowerShell 5.1 で3画面拡大鏡のC#ソースをコンパイル検証
-        shell: pwsh
-        run: |
-          & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\Verify-MagnifierSource.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Three-monitor magnifier build failed' }
       - name: Package commit version identifier for manual updates
         shell: pwsh
         run: |

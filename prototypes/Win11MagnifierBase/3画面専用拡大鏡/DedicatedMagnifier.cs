@@ -108,6 +108,10 @@ namespace Win11Magnifier
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool MagSetWindowSource(IntPtr hwnd, MagRect rect);
 
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         internal static extern IntPtr CreateWindowEx(
             int exStyle, string className, string windowName, int style,
@@ -465,6 +469,22 @@ namespace Win11Magnifier
         }
     }
 
+    internal static class MagnifierSourceGeometry
+    {
+        internal static Rectangle AtPointer(Point point, Rectangle bounds, Size view,
+            float zoom, out float effectiveZoom)
+        {
+            // A larger viewer must still sample only the selected work monitor.
+            effectiveZoom = Math.Max(zoom, Math.Max((float)view.Width / Math.Max(1, bounds.Width),
+                                                   (float)view.Height / Math.Max(1, bounds.Height)));
+            int width = Math.Min(bounds.Width, Math.Max(1, (int)Math.Round(view.Width / effectiveZoom)));
+            int height = Math.Min(bounds.Height, Math.Max(1, (int)Math.Round(view.Height / effectiveZoom)));
+            int x = Math.Max(bounds.Left, Math.Min(point.X - width / 2, bounds.Right - width));
+            int y = Math.Max(bounds.Top, Math.Min(point.Y - height / 2, bounds.Bottom - height));
+            return new Rectangle(x, y, width, height);
+        }
+    }
+
     internal static class MagnifierGestureMath
     {
         internal static int HorizontalSteps(int deltaPixels) { return deltaPixels / 24; }
@@ -600,7 +620,9 @@ namespace Win11Magnifier
         private bool updatingDisplays;
         private bool closing;
         private string savedDevice = "";
-        private WinMagApi.MagRect? lastSource;
+        private const int WM_POWERBROADCAST = 0x0218;
+        private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+        private bool rebuildMagnifier;
         private Point? trackedPoint;
         private Rectangle trackedBounds = Rectangle.Empty;
         private string trackedDevice = "";
@@ -676,8 +698,7 @@ namespace Win11Magnifier
                 savedDevice = choice.Screen.DeviceName;
                 SaveSettings();
                 PutOnScreen(choice.Screen, true);
-                lastSource = null;
-            };
+                };
             bar.Controls.Add(displaySelector);
 
             minusButton = MakeButton("－", "倍率を下げる", 56);
@@ -903,7 +924,7 @@ namespace Win11Magnifier
             UpdateVoiceRateLabel();
 
             followTimer = new Timer();
-            followTimer.Interval = 40; // 25 checks/sec, only update source on change.
+            followTimer.Interval = 40; // Request a redraw ~25 times/sec, even at a fixed source.
             followTimer.Tick += delegate { UpdateDrawer(Cursor.Position); TickFollow(); };
             voiceSyncTimer = new Timer();
             voiceSyncTimer.Interval = 350;
@@ -976,24 +997,7 @@ namespace Win11Magnifier
                 if (displaySelector.SelectedItem == null)
                     throw new InvalidOperationException("利用できるモニターがありません。");
 
-                // The native Magnifier child is placed directly in the layered Form,
-                // NOT inside the unlayered placeholder Panel.
-                Rectangle r = ViewRectangleInForm();
-                magHandle = WinMagApi.CreateWindowEx(
-                    0, "Magnifier", "MagnifierContent",
-                    WinMagApi.WS_CHILD | WinMagApi.WS_VISIBLE | WinMagApi.MS_SHOWMAGNIFIEDCURSOR,
-                    r.Left, r.Top, Math.Max(1, r.Width), Math.Max(1, r.Height),
-                    Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-                if (magHandle == IntPtr.Zero)
-                    throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大描画領域を作成できませんでした"));
-
-                // Native Magnifier is a separate child HWND, so ordinary Panel
-                // MouseDown/MouseMove handlers would never receive its input.
-                previewInput = new PreviewDragInput(this, magHandle);
-                controlDrawer.BringToFront();
-                ApplyZoom(zoom);
-                ResizeMagnifier();
-                TickFollow();
+                CreateMagnifierWindow();
                 followTimer.Start();
                 voiceSyncTimer.Start();
                 // The optional global listener is independent of focus. A failure
@@ -1012,6 +1016,51 @@ namespace Win11Magnifier
                 }
             }
             catch (Exception ex) { FailAndStop(ex); }
+        }
+
+        private void CreateMagnifierWindow()
+        {
+            // The native control must be a direct child of the layered form.
+            LayoutDrawer();
+            Rectangle r = ViewRectangleInForm();
+            magHandle = WinMagApi.CreateWindowEx(
+                0, "Magnifier", "MagnifierContent",
+                WinMagApi.WS_CHILD | WinMagApi.WS_VISIBLE | WinMagApi.MS_SHOWMAGNIFIEDCURSOR,
+                r.Left, r.Top, Math.Max(1, r.Width), Math.Max(1, r.Height),
+                Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+            if (magHandle == IntPtr.Zero)
+                throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大描画領域を作成できませんでした"));
+
+            previewInput = new PreviewDragInput(this, magHandle);
+            controlDrawer.BringToFront();
+            appliedZoom = -1f;
+            lastView = r;
+            ApplyZoom(zoom);
+        }
+
+        private void DestroyMagnifierWindow()
+        {
+            if (previewInput != null)
+            {
+                previewInput.Detach();
+                previewInput = null;
+            }
+            if (magHandle != IntPtr.Zero)
+            {
+                WinMagApi.DestroyWindow(magHandle);
+                magHandle = IntPtr.Zero;
+            }
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == WM_POWERBROADCAST &&
+                message.WParam.ToInt64() == PBT_APMRESUMEAUTOMATIC)
+            {
+                // Defer until the next visible refresh on the WinForms UI thread.
+                rebuildMagnifier = true;
+            }
+            base.WndProc(ref message);
         }
 
         private void ReloadDisplays()
@@ -1152,7 +1201,7 @@ namespace Win11Magnifier
 
         private void ResizeMagnifier()
         {
-            if (magHandle == IntPtr.Zero || closing || IsDisposed) return;
+            if (magHandle == IntPtr.Zero || rebuildMagnifier || closing || IsDisposed) return;
             LayoutDrawer();
             Rectangle r = ViewRectangleInForm();
             if (r.Width < 1 || r.Height < 1) return;
@@ -1163,7 +1212,6 @@ namespace Win11Magnifier
                 FailAndStop(new InvalidOperationException(WinMagApi.LastErrorMessage("拡大画面のサイズを変更できませんでした")));
                 return;
             }
-            lastSource = null;
             TickFollow();
         }
 
@@ -1528,7 +1576,7 @@ namespace Win11Magnifier
             float previous = zoom;
             zoom = requested;
             zoomLabel.Text = zoom.ToString("0.00", CultureInfo.InvariantCulture) + "倍";
-            if (magHandle != IntPtr.Zero)
+            if (magHandle != IntPtr.Zero && !rebuildMagnifier)
             {
                 try { ApplyZoom(zoom); }
                 catch (Exception e)
@@ -1540,7 +1588,6 @@ namespace Win11Magnifier
                 }
             }
             if (persist) SaveSettings();
-            lastSource = null;
             TickFollow();
             return true;
         }
@@ -1556,9 +1603,17 @@ namespace Win11Magnifier
 
         private void TickFollow()
         {
-            if (closing || magHandle == IntPtr.Zero || WindowState == FormWindowState.Minimized) return;
+            if (closing || !Visible || WindowState == FormWindowState.Minimized) return;
             try
             {
+                if (rebuildMagnifier)
+                {
+                    rebuildMagnifier = false;
+                    DestroyMagnifierWindow();
+                    CreateMagnifierWindow();
+                }
+                if (magHandle == IntPtr.Zero) return;
+
                 Point mouse = Cursor.Position;
                 Screen sourceScreen = Screen.FromPoint(mouse);
                 Screen viewingScreen = Screen.FromHandle(Handle);
@@ -1591,31 +1646,18 @@ namespace Win11Magnifier
 
                 Rectangle view = ViewRectangleInForm();
                 if (view.Width < 1 || view.Height < 1) return;
-                Rectangle bounds = trackedBounds;
-                // Prevent capture from crossing into the viewer monitor when
-                // the output is physically larger than the source monitor.
-                // A minimum effective zoom is needed in that case.
-                float minimumToFit = Math.Max((float)view.Width / Math.Max(1, bounds.Width),
-                                              (float)view.Height / Math.Max(1, bounds.Height));
-                float effectiveZoom = Math.Max(zoom, minimumToFit);
+                float effectiveZoom;
+                Rectangle source = MagnifierSourceGeometry.AtPointer(trackedPoint.Value,
+                    trackedBounds, view.Size, zoom, out effectiveZoom);
                 ApplyZoom(effectiveZoom);
-                int srcW = Math.Min(bounds.Width, Math.Max(1, (int)Math.Round(view.Width / effectiveZoom)));
-                int srcH = Math.Min(bounds.Height, Math.Max(1, (int)Math.Round(view.Height / effectiveZoom)));
-                int srcX = trackedPoint.Value.X - srcW / 2;
-                int srcY = trackedPoint.Value.Y - srcH / 2;
 
-                // Keep the source as far as possible inside its physical monitor,
-                // preventing sudden jumps or a feedback loop on the viewer display.
-                srcX = srcW >= bounds.Width ? bounds.Left : Math.Max(bounds.Left, Math.Min(srcX, bounds.Right - srcW));
-                srcY = srcH >= bounds.Height ? bounds.Top : Math.Max(bounds.Top, Math.Min(srcY, bounds.Bottom - srcH));
-
-                WinMagApi.MagRect rect = new WinMagApi.MagRect(srcX, srcY, srcX + srcW, srcY + srcH);
-                if (!lastSource.HasValue || !EqualRect(lastSource.Value, rect))
-                {
-                    if (!WinMagApi.MagSetWindowSource(magHandle, rect))
-                        throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大位置を更新できませんでした"));
-                    lastSource = rect;
-                }
+                // A fixed source rectangle can still contain moving content.
+                // Request paint asynchronously, as in Microsoft's Magnification API sample.
+                WinMagApi.MagRect rect = new WinMagApi.MagRect(source.Left, source.Top, source.Right, source.Bottom);
+                if (!WinMagApi.MagSetWindowSource(magHandle, rect))
+                    throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大位置を更新できませんでした"));
+                if (!WinMagApi.InvalidateRect(magHandle, IntPtr.Zero, true))
+                    throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大画面を再描画できませんでした"));
                 string status = frozen ? "追従停止中" : (inViewerScreen ? "表示位置を保持中" : "マウス追従中");
                 UpdateState(trackedDevice.Replace("\\\\.\\", "") +
                     " を" + effectiveZoom.ToString("0.##", CultureInfo.InvariantCulture) +
@@ -1624,11 +1666,6 @@ namespace Win11Magnifier
                     "。1回ドラッグ＝拡大±10％ポイント／48px。2回目を押し続けてドラッグ＝音声速度±1段階／48px。元画面へのクリック送信なし。");
             }
             catch (Exception e) { FailAndStop(e); }
-        }
-
-        private static bool EqualRect(WinMagApi.MagRect a, WinMagApi.MagRect b)
-        {
-            return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
         }
 
         private void UpdateState(string message)
@@ -1655,11 +1692,11 @@ namespace Win11Magnifier
             {
                 BeginInvoke((MethodInvoker)delegate {
                     if (closing || IsDisposed) return;
-                    lastSource = null;
                     trackedPoint = null;
                     trackedBounds = Rectangle.Empty;
                     trackedDevice = "";
-                    try { ReloadDisplays(); ResizeMagnifier(); }
+                    rebuildMagnifier = true;
+                    try { ReloadDisplays(); }
                     catch (Exception e) { FailAndStop(e); }
                 });
             }
@@ -1758,16 +1795,7 @@ namespace Win11Magnifier
                 try { speechSynth.Dispose(); } catch { }
                 speechSynth = null;
             }
-            if (previewInput != null)
-            {
-                previewInput.Detach();
-                previewInput = null;
-            }
-            if (magHandle != IntPtr.Zero)
-            {
-                WinMagApi.DestroyWindow(magHandle);
-                magHandle = IntPtr.Zero;
-            }
+            DestroyMagnifierWindow();
         }
     }
 }

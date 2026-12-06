@@ -48,7 +48,19 @@ try {
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/LICENSE' -OutFile (Join-Path $licenses 'PaddleOCR-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/meloht/RapidOCRSharpOnnx/master/LICENSE.txt' -OutFile (Join-Path $licenses 'RapidOCRSharpOnnx-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/shimat/opencvsharp/master/LICENSE' -OutFile (Join-Path $licenses 'OpenCvSharp-Apache-2.0.txt') -TimeoutSec 90
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/microsoft/onnxruntime/main/LICENSE' -OutFile (Join-Path $licenses 'OnnxRuntime-MIT.txt') -TimeoutSec 90
+    # Use the license from the exact ONNX Runtime package restored for publish.
+    $assetsPath=Join-Path $PSScriptRoot '../src/ScreenReaderAssist/obj/project.assets.json'
+    $assets=Get-Content -LiteralPath $assetsPath -Raw | ConvertFrom-Json -AsHashtable
+    $onnxLibrary=$assets.libraries.Keys | Where-Object { $_ -like 'Microsoft.ML.OnnxRuntime/*' } |
+        Select-Object -First 1
+    if(-not $onnxLibrary){throw 'ONNX Runtime package missing from restore assets'}
+    $packagePath=$assets.libraries[$onnxLibrary].path
+    $onnxLicense=foreach($folder in $assets.packageFolders.Keys){
+        $candidate=Join-Path (Join-Path $folder $packagePath) 'LICENSE'
+        if(Test-Path -LiteralPath $candidate -PathType Leaf){$candidate; break}
+    }
+    if(-not $onnxLicense){throw "License missing from restored NuGet package: $onnxLibrary"}
+    Copy-Item -LiteralPath $onnxLicense -Destination (Join-Path $licenses 'OnnxRuntime-MIT.txt') -Force
     foreach($license in (Get-ChildItem $licenses -File)){
         if($license.Length -lt 1000){throw "Missing third-party license: $($license.Name)"}
     }
