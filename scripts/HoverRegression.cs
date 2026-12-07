@@ -15,6 +15,10 @@ namespace Win11Magnifier {
         private static FieldInfo Field(string name) {
             return typeof(DedicatedViewer).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
         }
+        private static bool mangaTileFits(TableLayoutPanel grid) {
+            foreach(Control c in grid.Controls) if(!grid.ClientRectangle.Contains(c.Bounds)) return false;
+            return grid.Controls.Count==23 && grid.GetControlFromPosition(0,0).Text.StartsWith("漫画") && grid.GetColumnSpan(grid.GetControlFromPosition(0,0))==2;
+        }
         private static void TestWindow() {
             using (DedicatedViewer viewer = new DedicatedViewer(true)) {
                 viewer.Location = new Point(25,25);
@@ -46,6 +50,9 @@ namespace Win11Magnifier {
                     Check(plus.Font.Size >= 9f,"adaptive menu font");
                     var grid=(TableLayoutPanel)controls.Controls[0];
                     Check(!grid.AutoScroll && grid.ColumnCount==4,"non-scrolling four column menu");
+                    Size savedGrid=controls.Size; controls.Size=new Size(1920,1040); controls.PerformLayout(); grid.PerformLayout();
+                    Check(mangaTileFits(grid),"Full HD manga tile and all controls fit");
+                    controls.Size=savedGrid; controls.PerformLayout(); grid.PerformLayout();
                     foreach(Control c in grid.Controls) Check(grid.ClientRectangle.Contains(c.Bounds),"menu tile inside grid: "+c.Name);
                     CheckBox manga = (CheckBox)Field("mangaToggle").GetValue(viewer);
                     manga.Checked=true;
