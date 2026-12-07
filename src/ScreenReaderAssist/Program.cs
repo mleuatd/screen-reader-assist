@@ -43,7 +43,8 @@ internal static class Program
         int horizontalInk=rows.Sum(r=>r.Width*r.Height);
         int verticalInk=columns.Where(c=>c.Height>=2*c.Width).Sum(c=>c.Width*c.Height);
         int tallColumns=columns.Count(c=>c.Height>=2*c.Width);
-        bool clearlyHorizontal=horizontalInk>0 && (tallColumns==0 || (rows.Count*2<=tallColumns && horizontalInk>verticalInk*1.65));
+        bool wideSingleRow=rows.Count==1 && rows[0].Width>=rows[0].Height*4 && rows[0].Width>=w*.45;
+        bool clearlyHorizontal=wideSingleRow || (horizontalInk>0 && (tallColumns==0 || (rows.Count*2<=tallColumns && horizontalInk>verticalInk*1.65)));
         if(clearlyHorizontal){
             string horizontal=await ocr.RecognizeAsync(bmp,true);
             if(Japanese(horizontal)>=2)return horizontal;
