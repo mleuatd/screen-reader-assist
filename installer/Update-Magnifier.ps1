@@ -105,11 +105,44 @@ function Get-ReleaseAsset($release, [string]$name) {
 
 function Download-ReleaseAsset($release, [string]$name, [string]$to) {
     $asset = Get-ReleaseAsset $release $name
+    # Windows PowerShell 5.1 progress rendering can slow large downloads.
+    Write-Host ('取得中：' + $name + ' (' + [math]::Round($asset.size / 1MB,1) + ' MB)')
+    $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $to -TimeoutSec 360
     $actualSize = (Get-Item -LiteralPath $to).Length
     if ($actualSize -ne [long]$asset.size) {
         throw ('ダウンロードしたファイルのサイズが一致しません：' + $name)
     }
+}
+
+function Assert-ReleaseHash([string]$path,[string]$name,[string]$checksums) {
+    $matches = @(Get-Content -LiteralPath $checksums -Encoding ASCII |
+        Where-Object { $_ -match ('(?i)^([0-9a-f]{64})\s+\*?' + [regex]::Escape($name) + '$') })
+    if ($matches.Count -ne 1) { throw ('SHA-256情報がありません：' + $name) }
+    $expected = [regex]::Match($matches[0], '(?i)^[0-9a-f]{64}').Value
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
+        throw ('SHA-256が一致しません：' + $name)
+    }
+}
+
+function Test-ReusableModels([string]$root,$manifest) {
+    foreach ($name in @('ppocrv6_det.onnx','ppocrv6_rec.onnx')) {
+        $property = $manifest.models.PSObject.Properties[$name]
+        if (-not $property -or [string]$property.Value -notmatch '^[0-9a-fA-F]{64}$') { return $false }
+        $file = Join-Path (Join-Path $root 'models') $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne [string]$property.Value) { return $false }
+    }
+    return $true
+}
+
+function Copy-ReusableModels([string]$source,[string]$target,$manifest) {
+    $modelFolder = Join-Path $target 'models'
+    New-Item -ItemType Directory -Path $modelFolder -Force | Out-Null
+    foreach ($name in @('ppocrv6_det.onnx','ppocrv6_rec.onnx')) {
+        Copy-Item -LiteralPath (Join-Path (Join-Path $source 'models') $name) -Destination (Join-Path $modelFolder $name) -Force
+    }
+    if (-not (Test-ReusableModels $target $manifest)) { throw '再利用モデルの照合に失敗しました。' }
 }
 
 function Make-Shortcuts {
@@ -198,19 +231,48 @@ try {
     }
     Write-Host '新しい版を確認しました。更新ZIPをダウンロードします。'
     Download-ReleaseAsset $release 'CHECKSUMS.sha256' $checksumFile
-    Download-ReleaseAsset $release $expectedAsset $archive
-
-    $checks = @(Get-Content -LiteralPath $checksumFile -Encoding ASCII |
-        Where-Object { $_ -match ('(?i)^([0-9a-f]{64})\s+\*?' +
-            [regex]::Escape($expectedAsset) + '$') })
-    if ($checks.Count -ne 1) { throw '公開済みZIPのSHA-256検証情報がありません。' }
-    $expectedHash = [regex]::Match($checks[0], '(?i)^[0-9a-f]{64}').Value
-    $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-    if ($expectedHash -ne $actualHash) {
-        throw 'ZIPのSHA-256が一致しません。更新を中止し、既存版を維持します。'
+    $incremental = $false
+    # Optional shortcut, never changes installed files and never trusts timestamps.
+    try {
+        if (-not (Test-Path -LiteralPath $destination -PathType Container)) { throw '初回インストール' }
+        $manifestName = 'model-reuse.json'
+        $coreName = 'ScreenReaderAssist-core.zip'
+        $manifestPath = Join-Path $work $manifestName
+        Download-ReleaseAsset $release $manifestName $manifestPath
+        Assert-ReleaseHash $manifestPath $manifestName $checksumFile
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($manifest.version -ne $newVersion) { throw '差分のバージョン不一致' }
+        if (-not (Test-ReusableModels $destination $manifest)) { throw 'OCRモデルが変更されています' }
+        $coreAsset = Get-ReleaseAsset $release $coreName
+        $fullAsset = Get-ReleaseAsset $release $expectedAsset
+        if ($coreAsset.size -ge $fullAsset.size) { throw '差分が全体より小さくありません' }
+        Write-Host '変更のないOCRモデルを再利用します。'
+        Download-ReleaseAsset $release $coreName $archive
+        Assert-ReleaseHash $archive $coreName $checksumFile
+        Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
+        if ((Get-Content -LiteralPath (Join-Path $unpacked 'version.txt') -Raw -Encoding ASCII).Trim() -ne $newVersion) { throw '差分ZIPのバージョン不一致' }
+        Copy-ReusableModels $destination $unpacked $manifest
+        $incremental = $true
+        Write-Host '差分更新のSHA-256検証に成功しました。'
+    } catch {
+        Write-Host ('通常の全体更新に切り替えます：' + $_.Exception.Message)
+        if (Test-Path -LiteralPath $unpacked) { Remove-Item -LiteralPath $unpacked -Recurse -Force }
+        if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
     }
-    Write-Host 'GitHub配布ZIPのSHA-256検証に成功しました。'
-    Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
+    if (-not $incremental) {
+        Download-ReleaseAsset $release $expectedAsset $archive
+        $checks = @(Get-Content -LiteralPath $checksumFile -Encoding ASCII |
+            Where-Object { $_ -match ('(?i)^([0-9a-f]{64})\s+\*?' +
+                [regex]::Escape($expectedAsset) + '$') })
+        if ($checks.Count -ne 1) { throw '公開済みZIPのSHA-256検証情報がありません。' }
+        $expectedHash = [regex]::Match($checks[0], '(?i)^[0-9a-f]{64}').Value
+        $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ($expectedHash -ne $actualHash) {
+            throw 'ZIPのSHA-256が一致しません。更新を中止し、既存版を維持します。'
+        }
+        Write-Host 'GitHub配布ZIPのSHA-256検証に成功しました。'
+        Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
+    }
     foreach ($required in @(
         'ScreenReaderAssist.exe','拡大鏡実行.bat','最新版に更新.bat',
         'Update-Magnifier.ps1','models\ppocrv6_det.onnx',
