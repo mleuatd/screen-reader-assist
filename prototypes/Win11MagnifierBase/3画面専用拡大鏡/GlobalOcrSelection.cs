@@ -57,6 +57,10 @@ namespace Win11Magnifier
         private int selectionButtonKey;
         private int selectionButtonUpMessage;
         private bool busy;
+        private volatile int mangaGeneration;
+        private Point? mangaDown;
+        private bool mangaPageDown;
+        internal void CancelManga() { mangaGeneration++; mangaDown = null; SuspendHover(); }
         private bool outlineVisible;
         private Point from;
         private Point to;
@@ -233,6 +237,20 @@ namespace Win11Magnifier
             try
             {
                 int msg = message.ToInt32();
+                if (owner.MangaMode && !selecting && !Pressed(VK_MENU) && !Pressed(VK_CONTROL) && !Pressed(VK_LWIN) && !Pressed(VK_RWIN))
+                {
+                    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+                    {
+                        LowLevelMouseInfo m = (LowLevelMouseInfo)Marshal.PtrToStructure(info, typeof(LowLevelMouseInfo));
+                        Point at = new Point(m.pt.x,m.pt.y);
+                        if (msg == WM_LBUTTONDOWN) { mangaDown = owner.CanMangaRead(at) ? (Point?)at : null; mangaPageDown = Pressed(0x10); }
+                        else {
+                            Point? down = mangaDown; mangaDown = null;
+                            if (down.HasValue && HoverGate.Near(down.Value, at) && owner.CanMangaRead(at) && !busy)
+                                { bool page = mangaPageDown; owner.BeginInvoke((MethodInvoker)delegate { if(page) StartMangaPage(at); else StartManga(at); }); }
+                        }
+                    }
+                }
                 // The Windows Magnifier HWND does not reliably dispatch mouse
                 // events to its native subclass. Reuse this already-installed
                 // low-level listener for gestures that originate in the preview.
@@ -593,15 +611,148 @@ namespace Win11Magnifier
             finally { ReleaseDC(IntPtr.Zero, desktop); }
         }
 
-        private string RunLocalOcr(Rectangle clip, out bool unavailable, Point? hoverPoint = null)
+        private void StartMangaPage(Point at)
+        {
+            if (disposed || busy || !owner.MangaMode) return;
+            busy=true; SuspendHover(); owner.StopMangaSequence();
+            int generation=++mangaGeneration;
+            owner.ReportOcrStatus("ページの吹き出しを検索しています…");
+            ThreadPool.QueueUserWorkItem(delegate {
+                var results=new List<KeyValuePair<Rectangle,string>>();
+                string error="";
+                try {
+                    Rectangle clip=Screen.FromPoint(at).Bounds;
+                    using(var bmp=new Bitmap(clip.Width,clip.Height,PixelFormat.Format32bppArgb)){
+                        using(var g=Graphics.FromImage(bmp)) g.CopyFromScreen(clip.Location,Point.Empty,bmp.Size);
+                        if(IsBlackFrame(bmp)) throw new InvalidOperationException("画面を取得できません。");
+                        foreach(Rectangle bubble in FindPageBubbles(bmp)){
+                            if(disposed || generation!=mangaGeneration || results.Count>=16) break;
+                            byte[] encoded;
+                            using(var crop=bmp.Clone(bubble,PixelFormat.Format32bppArgb))
+                            using(var mem=new MemoryStream()){crop.Save(mem,ImageFormat.Png);encoded=mem.ToArray();}
+                            bool unavailable;
+                            string text=RunLocalOcr(Rectangle.Empty,out unavailable,null,null,null,encoded);
+                            if(!String.IsNullOrWhiteSpace(text))
+                                results.Add(new KeyValuePair<Rectangle,string>(new Rectangle(clip.X+bubble.X,clip.Y+bubble.Y,bubble.Width,bubble.Height),text));
+                        }
+                    }
+                } catch(Exception ex){error=ex.Message;}
+                try{if(!disposed && owner.IsHandleCreated) owner.BeginInvoke((MethodInvoker)delegate{
+                    busy=false;
+                    if(disposed || generation!=mangaGeneration || !owner.MangaMode)return;
+                    if(results.Count>0)owner.SpeakMangaPage(results);
+                    else owner.ReportOcrStatus(error.Length>0?error:"吹き出しを認識できませんでした。");
+                });}catch(InvalidOperationException){busy=false;}
+            });
+        }
+
+        internal static List<Rectangle> FindPageBubbles(Bitmap bmp)
+        {
+            int w=bmp.Width,h=bmp.Height;
+            var light=new bool[w*h]; var q=new int[w*h]; var result=new List<Rectangle>();
+            BitmapData bits=bmp.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+            try {
+                byte[] row=new byte[w*4];
+                for(int y=0;y<h;y++){Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
+                    for(int x=0;x<w;x++)light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;}
+            }finally{bmp.UnlockBits(bits);}
+            for(int seed=0;seed<light.Length;seed++){
+                if(!light[seed])continue;
+                int head=0,tail=1;q[0]=seed;light[seed]=false;
+                int l=seed%w,r=l,t=seed/w,b=t;bool edge=false;
+                while(head<tail){
+                    int p=q[head++],x=p%w,y=p/w;
+                    l=Math.Min(l,x);r=Math.Max(r,x);t=Math.Min(t,y);b=Math.Max(b,y);
+                    if(x==0||y==0||x==w-1||y==h-1)edge=true;
+                    if(x>0&&light[p-1]){light[p-1]=false;q[tail++]=p-1;}
+                    if(x<w-1&&light[p+1]){light[p+1]=false;q[tail++]=p+1;}
+                    if(y>0&&light[p-w]){light[p-w]=false;q[tail++]=p-w;}
+                    if(y<h-1&&light[p+w]){light[p+w]=false;q[tail++]=p+w;}
+                }
+                int bw=r-l+1,bh=b-t+1;
+                if(!edge&&bw>=Math.Max(15,w/75)&&bh>=Math.Max(15,h/75)&&bw<=w/2&&bh<=h*2/3&&tail>=bw*bh/3&&tail<=bw*bh*0.995)
+                    result.Add(new Rectangle(l,t,bw,bh));
+            }
+            // Japanese page order: right half first, then approximate rows, right to left.
+            result.Sort(delegate(Rectangle a,Rectangle b){
+                int ap=a.Left+a.Width/2>=w/2?0:1,bp=b.Left+b.Width/2>=w/2?0:1;
+                if(ap!=bp)return ap.CompareTo(bp);
+                int ar=a.Top/Math.Max(45,h/12),br=b.Top/Math.Max(45,h/12);
+                return ar!=br?ar.CompareTo(br):b.Left.CompareTo(a.Left);
+            });
+            if(result.Count>20)result.RemoveRange(20,result.Count-20);
+            return result;
+        }
+
+        private void StartManga(Point at)
+        {
+            if (disposed || busy || !owner.MangaMode) return;
+            busy = true;
+            SuspendHover();
+            owner.StopMangaSequence();
+            int generation = ++mangaGeneration;
+            owner.ReportOcrStatus("吹き出しを認識中…");
+            ThreadPool.QueueUserWorkItem(delegate {
+                string text = ""; Rectangle region = Rectangle.Empty; string error = "";
+                try {
+                    Rectangle clip = Rectangle.Intersect(Screen.FromPoint(at).Bounds, new Rectangle(at.X-500,at.Y-500,1001,1001));
+                    bool unavailable;
+                    text = RunLocalOcr(clip, out unavailable, null, at, delegate(Rectangle b) { region = b; });
+                    if (unavailable) error = "画面を取得できません。";
+                } catch (Exception ex) { error = ex.Message; }
+                try {
+                    if (!disposed && owner.IsHandleCreated) owner.BeginInvoke((MethodInvoker)delegate {
+                        busy = false;
+                        if (disposed || generation != mangaGeneration || !owner.MangaMode) return;
+                        if (error.Length > 0) owner.ReportOcrStatus(error);
+                        else owner.SpeakManga(text, region);
+                    });
+                } catch (InvalidOperationException) { busy = false; }
+            });
+        }
+
+        // White connected interior bounded by dark outlines. Reject page background.
+        internal static Rectangle FindMangaBubble(Bitmap bmp, Point at)
+        {
+            int w=bmp.Width,h=bmp.Height;
+            if (at.X<0 || at.Y<0 || at.X>=w || at.Y>=h) return Rectangle.Empty;
+            var light=new bool[w*h];
+            var area=new Rectangle(0,0,w,h);
+            BitmapData bits=bmp.LockBits(area,ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+            try {
+                byte[] row=new byte[w*4];
+                for(int y=0;y<h;y++){
+                    Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
+                    for(int x=0;x<w;x++) light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;
+                }
+            } finally { bmp.UnlockBits(bits); }
+            int seed=-1;
+            for(int r=0;r<=25 && seed<0;r++) for(int y=Math.Max(0,at.Y-r);y<=Math.Min(h-1,at.Y+r)&&seed<0;y++)
+                for(int x=Math.Max(0,at.X-r);x<=Math.Min(w-1,at.X+r);x++)
+                    if(light[y*w+x]){seed=y*w+x;break;}
+            if(seed<0)return Rectangle.Empty;
+            int[] q=new int[w*h]; int head=0,tail=1; q[0]=seed; light[seed]=false;
+            int l=seed%w,rgt=l,t=seed/w,b=t;
+            while(head<tail){
+                int p=q[head++],x=p%w,y=p/w;
+                if(x==0||y==0||x==w-1||y==h-1||tail>w*h/2)return Rectangle.Empty;
+                l=Math.Min(l,x);rgt=Math.Max(rgt,x);t=Math.Min(t,y);b=Math.Max(b,y);
+                int[] n={p-1,p+1,p-w,p+w};
+                foreach(int j in n) if(light[j]){light[j]=false;q[tail++]=j;}
+            }
+            if(rgt-l<20||b-t<20||at.X<l-5||at.X>rgt+5||at.Y<t-5||at.Y>b+5)return Rectangle.Empty;
+            return Rectangle.FromLTRB(l,t,rgt+1,b+1);
+        }
+
+        private string RunLocalOcr(Rectangle clip, out bool unavailable, Point? hoverPoint = null, Point? mangaPoint = null, Action<Rectangle> mangaRegion = null, byte[] suppliedImage = null)
         {
             unavailable = false;
             Stopwatch timing=Stopwatch.StartNew();
             long screenshotMs=0, pngMs=0, workerMs=0;
             try
             {
-                byte[] encoded;
-                using (Bitmap bmp = new Bitmap(clip.Width, clip.Height, PixelFormat.Format32bppArgb))
+                byte[] encoded = suppliedImage;
+                if (encoded == null) using (Bitmap bmp = new Bitmap(clip.Width, clip.Height, PixelFormat.Format32bppArgb))
                 {
                     using (Graphics graphics = Graphics.FromImage(bmp))
                         graphics.CopyFromScreen(clip.Left, clip.Top, 0, 0, bmp.Size, CopyPixelOperation.SourceCopy);
@@ -618,7 +769,15 @@ namespace Win11Magnifier
                     screenshotMs=timing.ElapsedMilliseconds;
                     using (MemoryStream memory = new MemoryStream())
                     {
-                        bmp.Save(memory, ImageFormat.Png);
+                        if (mangaPoint.HasValue)
+                        {
+                            Point local = new Point(mangaPoint.Value.X-clip.Left,mangaPoint.Value.Y-clip.Top);
+                            Rectangle bubble = FindMangaBubble(bmp,local);
+                            if (bubble.IsEmpty) return "";
+                            if (mangaRegion != null) mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
+                            using (Bitmap cropped = bmp.Clone(bubble, PixelFormat.Format32bppArgb)) cropped.Save(memory,ImageFormat.Png);
+                        }
+                        else bmp.Save(memory, ImageFormat.Png);
                         encoded = memory.ToArray();
                     }
                     pngMs=timing.ElapsedMilliseconds-screenshotMs;
@@ -639,6 +798,13 @@ namespace Win11Magnifier
                 start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File " + Quote(script);
                 if (hoverPoint.HasValue) start.Arguments += " -HoverX " + hoverPoint.Value.X.ToString(CultureInfo.InvariantCulture) + " -HoverY " + hoverPoint.Value.Y.ToString(CultureInfo.InvariantCulture);
                 start.WorkingDirectory = Path.GetDirectoryName(script);
+                if (mangaPoint.HasValue || suppliedImage != null)
+                {
+                    string reader=Path.Combine(Path.GetDirectoryName(start.WorkingDirectory),"ScreenReaderAssist.exe");
+                    if(File.Exists(reader)){
+                        start.FileName=reader; start.Arguments="--manga-ocr"; start.WorkingDirectory=Path.GetDirectoryName(reader);
+                    }
+                }
                 start.UseShellExecute = false;
                 start.CreateNoWindow = true;
                 start.WindowStyle = ProcessWindowStyle.Hidden;

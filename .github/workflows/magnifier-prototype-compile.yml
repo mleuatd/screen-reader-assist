@@ -70,3 +70,6 @@ jobs:
             if ($errors.Count -gt 0) { throw ('PowerShell parse errors: ' + $scriptFile.Name) }
           }
           Write-Host 'C# compilation and PowerShell 5.1 syntax validation successful (OCR/GUI operation not runtime-tested).'
+
+      - name: 拡大鏡の操作と漫画吹き出しの回帰テスト
+        run: ./scripts/Verify-MagnifierSource.ps1
