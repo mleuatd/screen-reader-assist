@@ -25,13 +25,14 @@ internal static class Program
             for(int xx=left;xx<right;xx++)for(int y=2;y<h-2;y++){
                 if(ink[xx,y]){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
             }
-            if(right-left>=7&&bottom-top>=2*(right-left))
+            if(right-left>=5&&bottom-top>=1.2*(right-left))
                 columns.Add(System.Drawing.Rectangle.FromLTRB(left,top,right,bottom+1));
         }
         string vertical="";
+        int verticalColumns=0, successfulColumns=0;
         if(columns.Count>0){
             int typical=columns.Max(c=>c.Width);
-            foreach(var col in columns.Where(c=>c.Width>=typical*.65).OrderByDescending(c=>c.X).Take(8)){
+            foreach(var col in columns.Where(c=>c.Width>=typical*.55).OrderByDescending(c=>c.X).Take(8)){
                 // Split using horizontal blank rows, then center each upright crop.
                 var glyphs=new List<System.Drawing.Rectangle>();
                 int y=col.Top;
@@ -43,7 +44,8 @@ internal static class Program
                         var last=glyphs[^1];glyphs[^1]=System.Drawing.Rectangle.FromLTRB(col.Left,last.Top,col.Right,y);
                     }else glyphs.Add(System.Drawing.Rectangle.FromLTRB(col.Left,top,col.Right,y));
                 }
-                if(glyphs.Count<2||glyphs.Count>40)continue;
+                if(glyphs.Count<1||glyphs.Count>40)continue;
+                verticalColumns++;
                 int cell=Math.Max(40,col.Width*3),pad=12;
                 using var strip=new System.Drawing.Bitmap(cell*glyphs.Count+pad*2,cell+pad*2);
                 using(var g=System.Drawing.Graphics.FromImage(strip)){
@@ -57,12 +59,14 @@ internal static class Program
                     }
                 }
                 var line=await ocr.RecognizeAsync(strip,true);
-                if(Japanese(line)>0)vertical+=line.Trim();
+                if(Japanese(line)>0){vertical+=line.Trim();successfulColumns++;}
             }
         }
         // Normal OCR remains useful for horizontal text and already-correct crops.
         string normal=await ocr.RecognizeAsync(bmp,true);
-        string best=Japanese(vertical)>Japanese(normal)?vertical:normal;
+        // Whole-image OCR can return the same characters in left-to-right order.
+        // Prefer the explicit column sequence when all detected columns were recognized.
+        string best=(verticalColumns>=2 && successfulColumns==verticalColumns && Japanese(vertical)>=Math.Max(2,Japanese(normal)*0.75)) || Japanese(vertical)>Japanese(normal)?vertical:normal;
         if(Japanese(best)<2 && w<=1000 && h<=1000){
             using var enlarged=new System.Drawing.Bitmap(w*2+32,h*2+32);
             using(var g=System.Drawing.Graphics.FromImage(enlarged)){g.Clear(System.Drawing.Color.White);g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.DrawImage(bmp,16,16,w*2,h*2);}
