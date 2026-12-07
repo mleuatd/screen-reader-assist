@@ -359,6 +359,15 @@ namespace Win11Magnifier
         private bool dragging;
         private Point? touchStart;
         private uint touchId;
+        private bool multiTouch;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TouchContact { public int x,y; public IntPtr source; public uint id,flags,mask,time; public UIntPtr extra; public uint width,height; }
+        [DllImport("user32.dll", SetLastError=true)] private static extern bool RegisterTouchWindow(IntPtr hwnd,uint flags);
+        [DllImport("user32.dll")] private static extern bool UnregisterTouchWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool GetTouchInputInfo(IntPtr handle,int count,[Out] TouchContact[] contacts,int size);
+        [DllImport("user32.dll")] private static extern bool CloseTouchInputHandle(IntPtr handle);
+        internal void SetMangaTouch(bool enabled) { touchStart=null; multiTouch=false; if(Handle!=IntPtr.Zero){if(enabled)RegisterTouchWindow(Handle,0);else UnregisterTouchWindow(Handle);} }
+        internal static bool IsTouchTap(Point start,Point end) { return Math.Abs(start.X-end.X)<=40 && Math.Abs(start.Y-end.Y)<=40; }
         [DllImport("user32.dll")]
         private static extern bool GetPointerType(uint pointerId, out uint pointerType);
         private bool hookOwned;
@@ -377,6 +386,7 @@ namespace Win11Magnifier
         {
             viewer = owner;
             AssignHandle(childHwnd);
+            SetMangaTouch(viewer.MangaMode);
         }
 
         private bool IsSecondClick(Point position, int ticks)
@@ -438,6 +448,26 @@ namespace Win11Magnifier
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg==0x0240 && viewer.MangaMode) // WM_TOUCH
+            {
+                try {
+                    int count=(int)(m.WParam.ToInt64() & 0xffff);
+                    if(count>0 && count<=64){
+                        var contacts=new TouchContact[count];
+                        if(GetTouchInputInfo(m.LParam,count,contacts,Marshal.SizeOf(typeof(TouchContact)))){
+                            foreach(var c in contacts){
+                                Point at=new Point(c.x/100,c.y/100);
+                                if((c.flags&2)!=0){if(touchStart.HasValue && touchId!=c.id){multiTouch=true;}else if(!multiTouch){touchStart=at;touchId=c.id;}}
+                                if(touchStart.HasValue && touchId==c.id){
+                                    if(!IsTouchTap(touchStart.Value,at))multiTouch=true;
+                                    if((c.flags&4)!=0){bool read=!multiTouch;touchStart=null;multiTouch=false;if(read)viewer.ReadMangaTouch(at);}
+                                }
+                            }
+                        }
+                    }
+                } finally { CloseTouchInputHandle(m.LParam); }
+                m.Result=IntPtr.Zero;return;
+            }
             // Native touch pointer messages need not be promoted to mouse clicks.
             if (viewer.MangaMode && (m.Msg == 0x0246 || m.Msg == 0x0247 || m.Msg == 0x0245))
             {
@@ -572,7 +602,7 @@ namespace Win11Magnifier
         internal void Detach()
         {
             FinishGesture(false);
-            if (Handle != IntPtr.Zero) ReleaseHandle();
+            if (Handle != IntPtr.Zero) { UnregisterTouchWindow(Handle); ReleaseHandle(); }
         }
     }
 
@@ -1120,6 +1150,7 @@ namespace Win11Magnifier
                 mangaToggle.BackColor = mangaToggle.Checked ? Color.Yellow : Color.FromArgb(42,64,91);
                 mangaToggle.ForeColor = mangaToggle.Checked ? Color.Black : Color.White;
                 if (globalOcr != null) globalOcr.CancelManga();
+                if (previewInput != null) previewInput.SetMangaTouch(MangaMode);
                 StopSpeaking();
             };
             readingBar.Controls.Add(mangaToggle);
