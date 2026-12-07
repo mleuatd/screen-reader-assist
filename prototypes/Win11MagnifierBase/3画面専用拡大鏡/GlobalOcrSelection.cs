@@ -728,7 +728,11 @@ namespace Win11Magnifier
 
         // White connected interior bounded by dark outlines. Reject page background.
         internal static Rectangle FindMangaBubble(Bitmap bmp, Point at)
+        { bool[] interior; return FindMangaInterior(bmp,at,out interior); }
+
+        private static Rectangle FindMangaInterior(Bitmap bmp, Point at,out bool[] interior)
         {
+            interior=null;
             int w=bmp.Width,h=bmp.Height;
             if (at.X<0 || at.Y<0 || at.X>=w || at.Y>=h) return Rectangle.Empty;
             var light=new bool[w*h];
@@ -741,12 +745,16 @@ namespace Win11Magnifier
                     for(int x=0;x<w;x++) light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;
                 }
             } finally { bmp.UnlockBits(bits); }
+            int[] q=new int[w*h];
+            // A click on a glyph may first find a tiny enclosed white counter.
+            // Discard that connected component and continue looking for the balloon.
+            for(int attempt=0;attempt<64;attempt++) {
             int seed=-1;
             for(int r=0;r<=25 && seed<0;r++) for(int y=Math.Max(0,at.Y-r);y<=Math.Min(h-1,at.Y+r)&&seed<0;y++)
                 for(int x=Math.Max(0,at.X-r);x<=Math.Min(w-1,at.X+r);x++)
                     if(light[y*w+x]){seed=y*w+x;break;}
             if(seed<0)return Rectangle.Empty;
-            int[] q=new int[w*h]; int head=0,tail=1; q[0]=seed; light[seed]=false;
+            int head=0,tail=1; q[0]=seed; light[seed]=false;
             int l=seed%w,rgt=l,t=seed/w,b=t;
             while(head<tail){
                 int p=q[head++],x=p%w,y=p/w;
@@ -755,10 +763,38 @@ namespace Win11Magnifier
                 int[] n={p-1,p+1,p-w,p+w};
                 foreach(int j in n) if(light[j]){light[j]=false;q[tail++]=j;}
             }
-            if(rgt-l<20||b-t<20||at.X<l-5||at.X>rgt+5||at.Y<t-5||at.Y>b+5)return Rectangle.Empty;
+            if(rgt-l<20||b-t<20||at.X<l-5||at.X>rgt+5||at.Y<t-5||at.Y>b+5)continue;
+            interior=new bool[w*h];
+            for(int i=0;i<tail;i++)interior[q[i]]=true;
             return Rectangle.FromLTRB(l,t,rgt+1,b+1);
+            }
+            return Rectangle.Empty;
         }
 
+        // Preserve the text inside the actual connected white region, rather
+        // than copying unrelated art within the bounding rectangle of a step.
+        internal static Bitmap CropMangaBubble(Bitmap bmp,Point at,out Rectangle region)
+        {
+            bool[] inside; region=FindMangaInterior(bmp,at,out inside);
+            if(region.IsEmpty)return null;
+            int w=bmp.Width;
+            int[] left=new int[region.Height],right=new int[region.Height];
+            int[] top=new int[region.Width],bottom=new int[region.Width];
+            for(int y=0;y<region.Height;y++){left[y]=region.Width;right[y]=-1;}
+            for(int x=0;x<region.Width;x++){top[x]=region.Height;bottom[x]=-1;}
+            for(int y=0;y<region.Height;y++)for(int x=0;x<region.Width;x++){
+                if(!inside[(region.Y+y)*w+region.X+x])continue;
+                left[y]=Math.Min(left[y],x);right[y]=Math.Max(right[y],x);
+                top[x]=Math.Min(top[x],y);bottom[x]=Math.Max(bottom[x],y);
+            }
+            var crop=bmp.Clone(region,PixelFormat.Format32bppArgb);
+            for(int y=0;y<region.Height;y++)for(int x=0;x<region.Width;x++){
+                // Intersect horizontal/vertical interior envelopes to retain
+                // opaque glyphs (holes in the white flood) but remove cutouts.
+                if(x<left[y]||x>right[y]||y<top[x]||y>bottom[x])crop.SetPixel(x,y,Color.White);
+            }
+            return crop;
+        }
 
         // When there is no closed balloon, infer a single compact text group from
         // nearby ink components. Never OCR the entire screen as a fallback.
@@ -856,12 +892,17 @@ namespace Win11Magnifier
                         if (mangaPoint.HasValue)
                         {
                             Point local = new Point(mangaPoint.Value.X-clip.Left,mangaPoint.Value.Y-clip.Top);
-                            Rectangle bubble = FindMangaBubble(bmp,local);
-                            Rectangle cluster = FindMangaTextCluster(bmp,local);
-                            if (bubble.IsEmpty) bubble = cluster;
-                            if (bubble.IsEmpty) return "";
-                            if (mangaRegion != null) mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
-                            using (Bitmap cropped = bmp.Clone(bubble, PixelFormat.Format32bppArgb)) cropped.Save(memory,ImageFormat.Png);
+                            Rectangle bubble;
+                            Bitmap cropped=CropMangaBubble(bmp,local,out bubble);
+                            if(cropped==null){
+                                bubble=FindMangaTextCluster(bmp,local);
+                                if(bubble.IsEmpty)return "";
+                                cropped=bmp.Clone(bubble,PixelFormat.Format32bppArgb);
+                            }
+                            using(cropped){
+                                if(mangaRegion!=null)mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
+                                cropped.Save(memory,ImageFormat.Png);
+                            }
                         }
                         else bmp.Save(memory, ImageFormat.Png);
                         encoded = memory.ToArray();
