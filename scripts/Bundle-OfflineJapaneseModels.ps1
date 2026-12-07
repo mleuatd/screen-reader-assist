@@ -48,34 +48,11 @@ try {
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/LICENSE' -OutFile (Join-Path $licenses 'PaddleOCR-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/meloht/RapidOCRSharpOnnx/master/LICENSE.txt' -OutFile (Join-Path $licenses 'RapidOCRSharpOnnx-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/shimat/opencvsharp/master/LICENSE' -OutFile (Join-Path $licenses 'OpenCvSharp-Apache-2.0.txt') -TimeoutSec 90
-    # Use the license delivered with the same pinned NuGet package that was built.
-    # This avoids a mutable upstream branch URL blocking releases.
+    # Use license from the exact NuGet package used for compilation.
     $nugetRoot=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $HOME '.nuget/packages'}
     $ortPackage=Join-Path $nugetRoot 'microsoft.ml.onnxruntime/1.30.0'
     $ortLicense=Get-ChildItem -LiteralPath $ortPackage -File -ErrorAction Stop |
-        Where-Object { $_.Name -match '^LICENSE(\.txt|\.md)?
-    foreach($license in (Get-ChildItem $licenses -File)){
-        if($license.Length -lt 1000){throw "Missing third-party license: $($license.Name)"}
-    }
-    $lines=@(
-        '# Offline Japanese OCR provenance',
-        'The models are bundled at build time. The Windows application never downloads them.',
-        'PP-OCRv6_small_det_onnx_infer and PP-OCRv6_small_rec_onnx_infer',
-        'Origin: PaddlePaddle official model distribution (paddle-model-ecology.bj.bcebos.com)',
-        'Inference: RapidOCRSharpOnnx 1.4.0, OpenCvSharp5, ONNX Runtime CPU.',
-        'Source and third-party license files are in the licenses folder.'
-    )
-    $lines | Set-Content -LiteralPath (Join-Path $models 'README.txt') -Encoding utf8
-    foreach($m in (Get-ChildItem $models -Filter '*.onnx' -File)){
-        $sha=(Get-FileHash $m.FullName -Algorithm SHA256).Hash
-        Write-Host ("MODEL SHA256: $($m.Name) $sha")
-        Add-Content -LiteralPath (Join-Path $models 'README.txt') -Value ("SHA256 $($m.Name) $sha")
-    }
-}
-finally {
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-}
- } |
+        Where-Object { $_.Name -in @('LICENSE','LICENSE.txt','LICENSE.md') } |
         Select-Object -First 1
     if(-not $ortLicense){throw 'Pinned ONNX Runtime NuGet package license file missing'}
     $ortBody=Get-Content -LiteralPath $ortLicense.FullName -Raw
@@ -85,29 +62,7 @@ finally {
     }
     Copy-Item -LiteralPath $ortLicense.FullName -Destination (Join-Path $licenses 'OnnxRuntime-MIT.txt') -Force
     Get-ChildItem -LiteralPath $ortPackage -File |
-        Where-Object { $_.Name -match '^ThirdPartyNotices(\.txt|\.md)?
-    foreach($license in (Get-ChildItem $licenses -File)){
-        if($license.Length -lt 1000){throw "Missing third-party license: $($license.Name)"}
-    }
-    $lines=@(
-        '# Offline Japanese OCR provenance',
-        'The models are bundled at build time. The Windows application never downloads them.',
-        'PP-OCRv6_small_det_onnx_infer and PP-OCRv6_small_rec_onnx_infer',
-        'Origin: PaddlePaddle official model distribution (paddle-model-ecology.bj.bcebos.com)',
-        'Inference: RapidOCRSharpOnnx 1.4.0, OpenCvSharp5, ONNX Runtime CPU.',
-        'Source and third-party license files are in the licenses folder.'
-    )
-    $lines | Set-Content -LiteralPath (Join-Path $models 'README.txt') -Encoding utf8
-    foreach($m in (Get-ChildItem $models -Filter '*.onnx' -File)){
-        $sha=(Get-FileHash $m.FullName -Algorithm SHA256).Hash
-        Write-Host ("MODEL SHA256: $($m.Name) $sha")
-        Add-Content -LiteralPath (Join-Path $models 'README.txt') -Value ("SHA256 $($m.Name) $sha")
-    }
-}
-finally {
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-}
- } |
+        Where-Object { $_.Name -in @('ThirdPartyNotices','ThirdPartyNotices.txt','ThirdPartyNotices.md') } |
         ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $licenses 'OnnxRuntime-ThirdPartyNotices.txt') -Force }
     foreach($license in (Get-ChildItem $licenses -File)){
         if($license.Length -lt 1000){throw "Missing third-party license: $($license.Name)"}
