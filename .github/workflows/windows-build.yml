@@ -98,6 +98,10 @@ jobs:
       - name: 一式を同梱し拡大鏡実行.batを生成
         shell: pwsh
         run: ./scripts/Prepare-OneClickMagnifierZip.ps1 -PublishDirectory publish
+      - name: 黒いコンソール非表示・拡大鏡と読み上げの連動終了を実プロセスで検証
+        shell: pwsh
+        timeout-minutes: 3
+        run: ./scripts/Verify-MagnifierLifecycle.ps1 -PublishDirectory publish
       - name: ZIP app
         shell: pwsh
         run: Compress-Archive -Path publish\* -DestinationPath ScreenReaderAssist-win-x64.zip
