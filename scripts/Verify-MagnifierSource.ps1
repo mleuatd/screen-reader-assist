@@ -18,7 +18,7 @@ foreach($name in @('System.Windows.Forms','System.Drawing','System.Speech',
     if(-not $assembly -or -not $assembly.Location){throw ('Missing assembly '+$name)}
     $refs += $assembly.Location
 }
-Add-Type -Path @($viewer.FullName,$mouse) -ReferencedAssemblies $refs -ErrorAction Stop
+Add-Type -Path @($viewer.FullName,$mouse,(Join-Path $PSScriptRoot 'HoverRegression.cs')) -ReferencedAssemblies $refs -ErrorAction Stop
 $compiled=[AppDomain]::CurrentDomain.GetAssemblies() |
     ForEach-Object { $_.GetType('Win11Magnifier.GlobalOcrSelection',$false) } |
     Where-Object { $null -ne $_ } | Select-Object -First 1
@@ -195,3 +195,5 @@ if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side dra
 # No C# WinForms GUI launch is performed by this test job.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
+
+Write-Host ('PASS: hover and drawer regressions: ' + [Win11Magnifier.DrawerRegression]::Run())

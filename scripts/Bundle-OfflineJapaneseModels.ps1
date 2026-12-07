@@ -48,7 +48,22 @@ try {
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/LICENSE' -OutFile (Join-Path $licenses 'PaddleOCR-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/meloht/RapidOCRSharpOnnx/master/LICENSE.txt' -OutFile (Join-Path $licenses 'RapidOCRSharpOnnx-Apache-2.0.txt') -TimeoutSec 90
     Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/shimat/opencvsharp/master/LICENSE' -OutFile (Join-Path $licenses 'OpenCvSharp-Apache-2.0.txt') -TimeoutSec 90
-    Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/microsoft/onnxruntime/main/LICENSE' -OutFile (Join-Path $licenses 'OnnxRuntime-MIT.txt') -TimeoutSec 90
+    # Use license from the exact NuGet package used for compilation.
+    $nugetRoot=if($env:NUGET_PACKAGES){$env:NUGET_PACKAGES}else{Join-Path $HOME '.nuget/packages'}
+    $ortPackage=Join-Path $nugetRoot 'microsoft.ml.onnxruntime/1.30.0'
+    $ortLicense=Get-ChildItem -LiteralPath $ortPackage -File -ErrorAction Stop |
+        Where-Object { $_.Name -in @('LICENSE','LICENSE.txt','LICENSE.md') } |
+        Select-Object -First 1
+    if(-not $ortLicense){throw 'Pinned ONNX Runtime NuGet package license file missing'}
+    $ortBody=Get-Content -LiteralPath $ortLicense.FullName -Raw
+    if($ortBody -notmatch 'MIT License' -or $ortBody -notmatch 'Microsoft Corporation' -or
+       $ortBody -notmatch 'Permission is hereby granted' -or $ortBody -notmatch 'THE SOFTWARE IS PROVIDED'){
+        throw 'Unexpected ONNX Runtime license text; release blocked'
+    }
+    Copy-Item -LiteralPath $ortLicense.FullName -Destination (Join-Path $licenses 'OnnxRuntime-MIT.txt') -Force
+    Get-ChildItem -LiteralPath $ortPackage -File |
+        Where-Object { $_.Name -in @('ThirdPartyNotices','ThirdPartyNotices.txt','ThirdPartyNotices.md') } |
+        ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $licenses 'OnnxRuntime-ThirdPartyNotices.txt') -Force }
     foreach($license in (Get-ChildItem $licenses -File)){
         if($license.Length -lt 1000){throw "Missing third-party license: $($license.Name)"}
     }
