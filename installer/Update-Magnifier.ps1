@@ -133,6 +133,21 @@ function Make-Shortcuts {
     $update.Save()
 }
 
+function Restore-PreviousInstallation([bool]$oldRenamed, [bool]$newInstalled) {
+    if ($oldRenamed -and -not (Test-Path -LiteralPath $backup -PathType Container)) {
+        throw '旧版バックアップが見つかりません。新しいフォルダーを削除せず保護します。'
+    }
+    if ($newInstalled -and (Test-Path -LiteralPath $destination)) {
+        # Rename the failed new version instead of deleting it. Keep both versions recoverable.
+        $failed = $installName + '_更新失敗_' + [guid]::NewGuid().ToString('N')
+        Rename-Item -LiteralPath $destination -NewName $failed -ErrorAction Stop
+    }
+    if ($oldRenamed -and -not (Test-Path -LiteralPath $destination)) {
+        Rename-Item -LiteralPath $backup -NewName $installName -ErrorAction Stop
+        Write-Host '旧版に戻しました。'
+    }
+}
+
 Require-Administrator
 if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitProcess) {
     throw '64ビットWindows 11と64ビットPowerShellが必要です。'
@@ -234,15 +249,7 @@ try {
     Write-Host '拡大鏡・日本語OCR・音声読み上げを使うときはネット接続不要です。'
 } catch {
     Write-Host ('更新失敗：' + $_.Exception.Message) -ForegroundColor Red
-    if ($newInstalled -and (Test-Path -LiteralPath $destination) -and $oldRenamed) {
-        Remove-Item -LiteralPath $destination -Recurse -Force -ErrorAction Stop
-        $newInstalled = $false
-    }
-    if ($oldRenamed -and -not (Test-Path -LiteralPath $destination) -and
-        (Test-Path -LiteralPath $backup)) {
-        Rename-Item -LiteralPath $backup -NewName $installName
-        Write-Host '旧版に戻しました。'
-    }
+    Restore-PreviousInstallation $oldRenamed $newInstalled
     throw
 } finally {
     if (Test-Path -LiteralPath $staging) {
