@@ -64,6 +64,22 @@ namespace Win11Magnifier {
             Check(!GlobalOcrSelection.ShouldBeginManualSelection(0x0201,true,false,false,true,false),"left off");
             Check(!GlobalOcrSelection.ShouldBeginManualSelection(0x0204,true,true,false,true,true),"Ctrl conflict");
             Check(!GlobalOcrSelection.ShouldBeginManualSelection(0x0201,false,false,false,true,true),"no alt");
+            ResumeRecoveryGate recovery = new ResumeRecoveryGate();
+            Check(!recovery.TryAutomatic(5000,25),"no recovery outside resume");
+            recovery.Resume(1000);
+            Check(!recovery.TryAutomatic(2999,25),"resume grace");
+            Check(!recovery.TryAutomatic(3000,24),"transient failure");
+            Check(recovery.TryAutomatic(3000,25),"confirmed API failure");
+            Check(!recovery.TryAutomatic(5000,25),"single recovery per resume");
+            recovery.Resume(6000);
+            Check(!recovery.TryAutomatic(8000,0),"successful frame never forces reset");
+            recovery.Disarm();
+            Check(!recovery.TryAutomatic(9000,25),"suspend or manual reset disarms");
+            recovery.Resume(10000);
+            Check(!recovery.TryAutomatic(25001,25),"recovery window expires");
+            Check(!recovery.TryAutomatic(25002,25),"expired recovery stays disarmed");
+            recovery.Resume(int.MaxValue-1000);
+            Check(recovery.TryAutomatic(unchecked(int.MaxValue+1001),25),"timer wrap");
             return checks;
         }
     }
