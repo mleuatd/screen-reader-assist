@@ -148,6 +148,9 @@ namespace Win11Magnifier
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool DestroyWindow(IntPtr hwnd);
 
+        [DllImport("user32.dll")]
+        internal static extern bool ShowWindow(IntPtr hwnd, int command);
+
         // Captures input on our magnifier child only while the left button is held.
         // There is no system-wide mouse hook or input injection.
         [DllImport("user32.dll", SetLastError = true)]
@@ -222,6 +225,25 @@ namespace Win11Magnifier
                 WinMagApi.MagUninitialize();
             }
         }
+    }
+
+    // A successful API call does not prove that particular video pixels
+    // are available. Recover only from a genuine renderer API failure.
+    internal sealed class ResumeRecoveryGate
+    {
+        private bool armed;
+        private int resumedAt;
+        internal void Resume(int now) { armed = true; resumedAt = now; }
+        internal bool TryAutomatic(int now, int failures)
+        {
+            if (!armed) return false;
+            int elapsed = unchecked(now - resumedAt);
+            if (elapsed > 15000) { armed = false; return false; }
+            if (failures < 25 || elapsed < 2000) return false;
+            armed = false;
+            return true;
+        }
+        internal void Disarm() { armed = false; }
     }
 
     internal sealed class DisplayChoice
@@ -674,6 +696,11 @@ namespace Win11Magnifier
         private bool hostExcluded;
         private bool trackingViewerTaskbar;
         private int consecutiveRefreshFailures;
+        private readonly ResumeRecoveryGate resumeRecovery = new ResumeRecoveryGate();
+        private bool rebuildingRenderer;
+        private bool powerEventsRegistered;
+        private bool logNextFrame;
+        private bool logFailureEpisode;
         private static readonly Func<IntPtr, WinMagApi.MagRect, bool> SetSourceFrame = WinMagApi.MagSetWindowSource;
         private static readonly Func<IntPtr, IntPtr, bool, bool> InvalidateFrame = WinMagApi.InvalidateRect;
         private Point? trackedPoint;
@@ -784,6 +811,9 @@ namespace Win11Magnifier
             Button largeControlsButton = MakeButton("操作を大きく表示", "倍率と音声速度の大きい操作ボタンを開く", 196);
             largeControlsButton.Click += delegate { OpenLargeControlPanel(); };
             bar.Controls.Add(largeControlsButton);
+            Button redrawButton = MakeButton("描画を再初期化", "F8と同じ。拡大鏡の描画領域だけを作り直します", 184);
+            redrawButton.Click += delegate { RebuildRenderer("manual"); };
+            bar.Controls.Add(redrawButton);
 
             dragToggle = new CheckBox();
             dragToggle.Text = "1回ドラッグ：拡大";
@@ -1019,10 +1049,29 @@ namespace Win11Magnifier
             FormClosing += delegate { ShutdownViewer(); };
             SizeChanged += delegate { ResizeMagnifier(); };
             SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            try { SystemEvents.PowerModeChanged += OnPowerModeChanged; powerEventsRegistered = true; }
+            catch (Exception) { WriteRenderDiagnostic("power-notification-unavailable"); }
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (keyData == Keys.F8 && !closing)
+            {
+                RebuildRenderer("manual");
+                return true;
+            }
+            if (keyData == Keys.F7 && !closing)
+            {
+                WriteRenderDiagnostic("user-display-visible");
+                ReportOcrStatus("表示結果を記録しました：映像が見える");
+                return true;
+            }
+            if (keyData == Keys.F6 && !closing)
+            {
+                WriteRenderDiagnostic("user-display-black");
+                ReportOcrStatus("表示結果を記録しました：黒画面");
+                return true;
+            }
             if (keyData == Keys.F9 && hoverToggle != null && !closing)
             {
                 hoverToggle.Checked = !hoverToggle.Checked;
@@ -1143,6 +1192,7 @@ namespace Win11Magnifier
                 ResizeMagnifier();
                 TickFollow();
                 followTimer.Start();
+                WriteRenderDiagnostic("viewer-started");
                 voiceSyncTimer.Start();
                 // The optional global listener is independent of focus. A failure
                 // to install it must never stop the magnifier or speech test UI.
@@ -1302,7 +1352,7 @@ namespace Win11Magnifier
 
         private void ResizeMagnifier()
         {
-            if (magHandle == IntPtr.Zero || closing || IsDisposed) return;
+            if (magHandle == IntPtr.Zero || closing || IsDisposed || rebuildingRenderer) return;
             LayoutDrawer();
             Rectangle r = ViewRectangleInForm();
             if (r.Width < 1 || r.Height < 1) return;
@@ -1757,7 +1807,7 @@ namespace Win11Magnifier
 
         private void TickFollow()
         {
-            if (closing || magHandle == IntPtr.Zero || WindowState == FormWindowState.Minimized) return;
+            if (closing || rebuildingRenderer || magHandle == IntPtr.Zero || WindowState == FormWindowState.Minimized) return;
             try
             {
                 Point mouse = Cursor.Position;
@@ -1818,11 +1868,28 @@ namespace Win11Magnifier
                     // transitions). Do not permanently stop or show a modal
                     // dialog. Retry on the next timer tick.
                     if (consecutiveRefreshFailures < 25) consecutiveRefreshFailures++;
+                    if (!logFailureEpisode)
+                    {
+                        logFailureEpisode = true;
+                        WriteRenderDiagnostic("frame-api-failure");
+                    }
                     if (consecutiveRefreshFailures == 25)
+                    {
                         UpdateState("拡大映像の更新を再試行しています。");
+                        if (resumeRecovery.TryAutomatic(Environment.TickCount, consecutiveRefreshFailures))
+                        {
+                            BeginInvoke((MethodInvoker)delegate { RebuildRenderer("resume-api-failure"); });
+                        }
+                    }
                     return;
                 }
                 consecutiveRefreshFailures = 0;
+                if (logNextFrame || logFailureEpisode)
+                {
+                    WriteRenderDiagnostic("frame-api-success");
+                    logNextFrame = false;
+                    logFailureEpisode = false;
+                }
                 string status = frozen ? "追従停止中・映像更新中" : (taskbar ? "タスクバー追従中" :
                     (inViewerScreen ? "表示位置保持・映像更新中" : "マウス追従中"));
                 UpdateState(trackedDevice.Replace("\\\\.\\", "") +
@@ -1832,6 +1899,120 @@ namespace Win11Magnifier
                     "。1回ドラッグ＝拡大±10％ポイント／48px。2回目を押し続けてドラッグ＝音声速度±1段階／48px。元画面へのクリック送信なし。");
             }
             catch (Exception e) { FailAndStop(e); }
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs args)
+        {
+            if (closing || !IsHandleCreated || IsDisposed) return;
+            PowerModes mode = args.Mode;
+            if (mode != PowerModes.Suspend && mode != PowerModes.Resume) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate {
+                    if (closing || IsDisposed) return;
+                    if (mode == PowerModes.Suspend)
+                    {
+                        resumeRecovery.Disarm();
+                        WriteRenderDiagnostic("suspend");
+                    }
+                    else
+                    {
+                        WriteRenderDiagnostic("resume");
+                        resumeRecovery.Resume(Environment.TickCount);
+                        consecutiveRefreshFailures = 0;
+                        logNextFrame = true;
+                        // Do not destroy a working native control on resume.
+                        // Resume observing and rebuild only for an API failure.
+                        if (magHandle != IntPtr.Zero) followTimer.Start();
+                    }
+                });
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        private void WriteRenderDiagnostic(string name)
+        {
+            // No pixel data, URLs, titles, recognized text or pointer positions.
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "日本語拡大鏡");
+                Directory.CreateDirectory(dir);
+                string file = Path.Combine(dir, "描画復帰ログ.txt");
+                if (File.Exists(file) && new FileInfo(file).Length >= 65536)
+                    File.WriteAllText(file, "", Encoding.UTF8);
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) +
+                    " " + name + " monitors=" + Screen.AllScreens.Length.ToString(CultureInfo.InvariantCulture) +
+                    " handle=" + (magHandle != IntPtr.Zero ? "yes" : "no") +
+                    " failures=" + consecutiveRefreshFailures.ToString(CultureInfo.InvariantCulture) +
+                    Environment.NewLine, Encoding.UTF8);
+            }
+            catch (Exception) { }
+        }
+
+        private void RebuildRenderer(string reason)
+        {
+            if (closing || IsDisposed || rebuildingRenderer || !IsHandleCreated ||
+                WindowState == FormWindowState.Minimized) return;
+            Rectangle r = ViewRectangleInForm();
+            if (r.Width < 1 || r.Height < 1) return;
+            rebuildingRenderer = true;
+            resumeRecovery.Disarm();
+            followTimer.Stop();
+            IntPtr candidate = IntPtr.Zero;
+            PreviewDragInput candidateInput = null;
+            WriteRenderDiagnostic("rebuild-start-" + reason);
+            try
+            {
+                // Prepare a hidden replacement so a failed attempt leaves the
+                // prior control in place. Do not alter DWM, drivers, playback,
+                // global screen settings, or protected-content policy.
+                candidate = WinMagApi.CreateWindowEx(0, "Magnifier", "MagnifierContent",
+                    WinMagApi.WS_CHILD | WinMagApi.MS_SHOWMAGNIFIEDCURSOR,
+                    r.Left, r.Top, r.Width, r.Height, Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (candidate == IntPtr.Zero)
+                    throw new InvalidOperationException("拡大描画領域の再作成に失敗しました。");
+                bool excluded = WinMagApi.MagSetWindowFilterList(candidate,
+                    WinMagApi.MW_FILTERMODE_EXCLUDE, 1, new IntPtr[] { Handle });
+                float scale = appliedZoom > 0f ? appliedZoom : zoom;
+                WinMagApi.MagTransform transform = WinMagApi.MagTransform.Scale(scale);
+                if (!WinMagApi.MagSetWindowTransform(candidate, ref transform))
+                    throw new InvalidOperationException("拡大倍率の再設定に失敗しました。");
+                if (trackedPoint.HasValue && !trackedBounds.IsEmpty)
+                {
+                    WinMagApi.MagRect source = MagnifierFrameMath.SourceRect(trackedPoint.Value, trackedBounds, r.Size, scale);
+                    if (!WinMagApi.MagSetWindowSource(candidate, source))
+                        throw new InvalidOperationException("拡大元の再設定に失敗しました。");
+                }
+                candidateInput = new PreviewDragInput(this, candidate);
+                IntPtr old = magHandle;
+                if (previewInput != null) previewInput.Detach();
+                previewInput = candidateInput;
+                candidateInput = null;
+                magHandle = candidate;
+                candidate = IntPtr.Zero;
+                hostExcluded = excluded;
+                appliedZoom = scale;
+                lastView = r;
+                consecutiveRefreshFailures = 0;
+                WinMagApi.ShowWindow(magHandle, 4); // SW_SHOWNOACTIVATE
+                if (old != IntPtr.Zero) WinMagApi.DestroyWindow(old);
+                RaiseDrawer();
+                WriteRenderDiagnostic("rebuild-api-success");
+                ReportOcrStatus("拡大描画領域を再初期化しました。");
+                logNextFrame = true;
+            }
+            catch (Exception)
+            {
+                WriteRenderDiagnostic("rebuild-api-failure");
+                ReportOcrStatus("描画の再初期化に失敗しました。従来の描画領域で再試行します。");
+            }
+            finally
+            {
+                if (candidateInput != null) candidateInput.Detach();
+                if (candidate != IntPtr.Zero) WinMagApi.DestroyWindow(candidate);
+                rebuildingRenderer = false;
+                if (!closing && magHandle != IntPtr.Zero) followTimer.Start();
+            }
         }
 
         private void UpdateState(string message)
@@ -1945,6 +2126,8 @@ namespace Win11Magnifier
                 globalOcr = null;
             }
             SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            if (powerEventsRegistered) SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            WriteRenderDiagnostic("viewer-close");
             followTimer.Stop();
             followTimer.Dispose();
             drawerTimer.Stop();
