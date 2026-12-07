@@ -704,6 +704,8 @@ namespace Win11Magnifier
         private readonly CheckBox mangaToggle;
         private Form mangaHighlight;
         private Timer mangaHighlightTimer;
+        private Timer mangaSequenceTimer;
+        private Queue<KeyValuePair<Rectangle,string>> mangaQueue;
         internal bool MangaMode { get { return mangaToggle != null && mangaToggle.Checked; } }
         private bool drawerPinned;
         private bool drawerOpen;
@@ -1087,6 +1089,7 @@ namespace Win11Magnifier
             mangaToggle = new CheckBox();
             mangaToggle.Appearance = Appearance.Button;
             mangaToggle.Text = "漫画モード OFF";
+            mangaToggle.AccessibleName = "漫画モード。クリックで吹き出し、Shiftとクリックで画面全体を読む";
             mangaToggle.AutoSize = true;
             mangaToggle.FlatStyle = FlatStyle.Flat;
             mangaToggle.ForeColor = Color.White;
@@ -1389,6 +1392,7 @@ namespace Win11Magnifier
             stateLabel.Font = new Font("Meiryo", 42f, FontStyle.Bold);
             stateLabel.AutoSize = true;
             rows.Controls.Add(stateLabel);
+            rows.Controls.SetChildIndex(mangaToggle, 1);
             controlDrawer.Controls.Clear();
             controlDrawer.Controls.Add(rows);
         }
@@ -1401,6 +1405,33 @@ namespace Win11Magnifier
             IntPtr root = WinMagApi.GetAncestor(hit, 2);
             return root != Handle && (!drawerWindow.IsHandleCreated || root != drawerWindow.Handle)
                 && (largeControlsWindow == null || !largeControlsWindow.IsHandleCreated || root != largeControlsWindow.Handle);
+        }
+
+        internal void StopMangaSequence()
+        {
+            if (mangaSequenceTimer != null) { mangaSequenceTimer.Stop(); mangaSequenceTimer.Dispose(); mangaSequenceTimer=null; }
+            mangaQueue=null;
+            ClearMangaHighlight();
+            if (speechSynth != null) try { speechSynth.SpeakAsyncCancelAll(); } catch { }
+        }
+
+        internal void SpeakMangaPage(List<KeyValuePair<Rectangle,string>> items)
+        {
+            StopMangaSequence();
+            if (!MangaMode || speechSynth==null || items.Count==0) return;
+            mangaQueue=new Queue<KeyValuePair<Rectangle,string>>(items);
+            mangaSequenceTimer=new Timer { Interval=100 };
+            int readyAt=0; bool waiting=false;
+            mangaSequenceTimer.Tick += delegate {
+                if (!MangaMode || speechSynth==null || mangaQueue==null) { StopMangaSequence(); return; }
+                if (speechSynth.State!=SynthesizerState.Ready) { waiting=false; return; }
+                if(!waiting){readyAt=Environment.TickCount;waiting=true;return;}
+                if(unchecked(Environment.TickCount-readyAt)<450)return;
+                if(mangaQueue.Count==0){StopMangaSequence();return;}
+                var item=mangaQueue.Dequeue();waiting=false;
+                SpeakManga(item.Value,item.Key);
+            };
+            mangaSequenceTimer.Start();
         }
 
         internal void ClearMangaHighlight()
@@ -1953,6 +1984,7 @@ namespace Win11Magnifier
 
         private void SpeakInputText()
         {
+            StopMangaSequence();
             if (speechSynth == null) return;
             string sample = speechText.Text.Trim();
             if (sample.Length == 0) return;
@@ -1973,7 +2005,8 @@ namespace Win11Magnifier
 
         private void StopSpeaking()
         {
-            ClearMangaHighlight();
+            if (globalOcr != null) globalOcr.CancelManga();
+            StopMangaSequence();
             if (globalOcr != null) globalOcr.SuspendHover();
             hoverSpeaking = false;
             if (speechSynth == null) return;
@@ -2342,7 +2375,7 @@ namespace Win11Magnifier
             }
             catch (Exception) { } // Shutdown must remain failure-safe.
             closing = true;
-            ClearMangaHighlight();
+            StopMangaSequence();
             if (globalOcr != null)
             {
                 globalOcr.Dispose();
