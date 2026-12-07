@@ -267,6 +267,33 @@ try {
   if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne '周囲からの視線'){throw "Two-column manga OCR mismatch: exit=$($answer.code) chars=$($answer.text.Length)"}
   Write-Host 'PASS: two vertical columns in right-to-left order.'
 }finally{$mf.Dispose();$mg.Dispose();$multi.Dispose()}
+# Three columns with unequal heights, touched from either edge of a balloon.
+$three=[Drawing.Bitmap]::new(550,570,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$tg=[Drawing.Graphics]::FromImage($three)
+$tf=[Drawing.Font]::new('Yu Gothic',27,[Drawing.FontStyle]::Bold)
+try {
+  $tg.Clear([Drawing.Color]::White)
+  $tg.DrawRectangle([Drawing.Pens]::Black,5,5,339,359)
+  $texts=@('周囲からの','視線','言葉')
+  for($col=0;$col -lt 3;$col++){
+    $chars=$texts[$col].ToCharArray()
+    for($i=0;$i -lt $chars.Length;$i++){ $tg.DrawString([string]$chars[$i],$tf,[Drawing.Brushes]::Black,255-105*$col,15+48*$i) }
+  }
+  $bubbleMethod=$compiled.GetMethod('FindMangaBubble',[Reflection.BindingFlags]'Static,NonPublic')
+  foreach($x in @(35,145,270)){
+    $box=$bubbleMethod.Invoke($null,@($three,[Drawing.Point]::new($x,110)))
+    if($box.Width -lt 300){throw 'Balloon lost a column depending on tap position'}
+  }
+  $crop=$three.Clone($box,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  try {$answer=Invoke-MangaWorker $crop}finally{$crop.Dispose()}
+  if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne '周囲からの視線言葉'){throw "Three-column OCR mismatch: exit=$($answer.code) chars=$($answer.text.Length)"}
+  Write-Host 'PASS: all three vertical columns in right-to-left order and same balloon from all tap positions.'
+}finally{$tf.Dispose();$tg.Dispose();$three.Dispose()}
+$touchType=[AppDomain]::CurrentDomain.GetAssemblies() | ForEach-Object { $_.GetType('Win11Magnifier.PreviewDragInput',$false) } | Where-Object { $_ } | Select-Object -First 1
+$tapMethod=$touchType.GetMethod('IsTouchTap',[Reflection.BindingFlags]'Static,NonPublic')
+if(-not $tapMethod.Invoke($null,@([Drawing.Point]::new(-1200,500),[Drawing.Point]::new(-1170,520)))){throw 'Touch tap drift or negative monitor coordinate rejected'}
+if($tapMethod.Invoke($null,@([Drawing.Point]::new(100,100),[Drawing.Point]::new(150,100)))){throw 'Touch drag misclassified as tap'}
+Write-Host 'PASS: touch tap tolerance on negative-coordinate monitor and drag rejection.'
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
