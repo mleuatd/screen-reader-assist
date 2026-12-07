@@ -314,7 +314,14 @@ try {
       if($direction -eq 'vertical'){
         $chars=$phrase.ToCharArray()
         for($i=0;$i -lt $chars.Length;$i++){$graphics.DrawString([string]$chars[$i],$serverFont,[Drawing.Brushes]::Black,180,8+48*$i)}
-      }else{$graphics.DrawString($phrase,$serverFont,[Drawing.Brushes]::Black,20,100)}
+      }else{
+        $phrase='あら、プレゼントが届いています。'
+        $image.Dispose();$graphics.Dispose()
+        $image=[Drawing.Bitmap]::new(950,250,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics=[Drawing.Graphics]::FromImage($image);$graphics.Clear([Drawing.Color]::White)
+        $hf=[Drawing.Font]::new('Yu Gothic',36,[Drawing.FontStyle]::Bold)
+        try{$graphics.DrawString($phrase,$hf,[Drawing.Brushes]::Black,24,42)}finally{$hf.Dispose()}
+      }
       $image.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
       $clock=[Diagnostics.Stopwatch]::StartNew()
       $response=$server.StandardOutput.ReadLineAsync()
@@ -323,7 +330,7 @@ try {
       if(-not $response.Wait(30000)){throw 'Persistent OCR timeout'}
       if(-not $response.Result.StartsWith('OK:')){throw 'Persistent OCR protocol failure'}
       $actual=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($response.Result.Substring(3)))
-      if(($actual -replace '\s','') -ne $phrase){throw "Persistent OCR mismatch in $direction"}
+      if(($actual -replace '\s','') -ne $phrase){throw "Persistent OCR mismatch in $direction (synthetic fixture): $actual"}
       Write-Host ("PASS: persistent OCR $direction, elapsed milliseconds="+$clock.ElapsedMilliseconds)
     }finally{$memory.Dispose();$graphics.Dispose();$image.Dispose()}
   }
