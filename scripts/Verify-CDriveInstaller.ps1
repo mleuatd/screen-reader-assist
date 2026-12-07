@@ -134,3 +134,43 @@ try {
     foreach($p in $children){try{if(-not $p.HasExited){$p.Kill();$p.WaitForExit(5000)|Out-Null}}catch{}}
     Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# Exercise the same SHA-256 functions used by the incremental update.
+foreach($functionName in @('Assert-ReleaseHash','Test-ReusableModels','Copy-ReusableModels')){
+    $definition=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName},$true)
+    if(-not $definition){throw ('Missing function: '+$functionName)}
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$fixture=Join-Path ([IO.Path]::GetTempPath()) ('DeltaTest-'+[guid]::NewGuid().ToString('N'))
+try {
+    $sourceDir=Join-Path $fixture 'source'
+    $targetDir=Join-Path $fixture 'target'
+    New-Item -ItemType Directory -Path (Join-Path $sourceDir 'models') -Force | Out-Null
+    $modelHashes=[ordered]@{}
+    foreach($name in @('ppocrv6_det.onnx','ppocrv6_rec.onnx')){
+        $file=Join-Path (Join-Path $sourceDir 'models') $name
+        Set-Content -LiteralPath $file -Value ('日本語OCR模擬モデル '+$name) -Encoding UTF8
+        $modelHashes[$name]=(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    }
+    $manifest=[pscustomobject]@{models=[pscustomobject]$modelHashes}
+    if(-not (Test-ReusableModels $sourceDir $manifest)){throw 'Matching models rejected'}
+    Copy-ReusableModels $sourceDir $targetDir $manifest
+    if(-not (Test-ReusableModels $targetDir $manifest)){throw 'Reconstructed models invalid'}
+    $changed=Join-Path (Join-Path $sourceDir 'models') 'ppocrv6_rec.onnx'
+    Add-Content -LiteralPath $changed -Value '破損'
+    if(Test-ReusableModels $sourceDir $manifest){throw 'Changed model accepted'}
+    $shaPath=Join-Path $fixture 'checks.txt'
+    $payload=Join-Path $fixture 'payload.zip'
+    Set-Content -LiteralPath $payload -Value '検証データ' -Encoding UTF8
+    Set-Content -LiteralPath $shaPath -Value ((Get-FileHash $payload -Algorithm SHA256).Hash+'  payload.zip') -Encoding ASCII
+    Assert-ReleaseHash $payload 'payload.zip' $shaPath
+    Add-Content -LiteralPath $payload -Value '破損'
+    $rejected=$false
+    try { Assert-ReleaseHash $payload 'payload.zip' $shaPath } catch {$rejected=$true}
+    if(-not $rejected){throw 'Damaged ZIP accepted'}
+    Remove-Item -LiteralPath $changed
+    if(Test-ReusableModels $sourceDir $manifest){throw 'Missing model accepted'}
+    Write-Host 'PASS: verified model reuse, reconstruction, changed/missing model rejection, corrupted ZIP rejection.'
+} finally {
+    Remove-Item -LiteralPath $fixture -Recurse -Force -ErrorAction SilentlyContinue
+}
