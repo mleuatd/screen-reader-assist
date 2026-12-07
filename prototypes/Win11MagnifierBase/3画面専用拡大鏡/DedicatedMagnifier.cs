@@ -357,6 +357,10 @@ namespace Win11Magnifier
         private readonly DedicatedViewer viewer;
         private Gesture currentGesture = Gesture.None;
         private bool dragging;
+        private Point? touchStart;
+        private uint touchId;
+        [DllImport("user32.dll")]
+        private static extern bool GetPointerType(uint pointerId, out uint pointerType);
         private bool hookOwned;
         private bool changed;
         private Point pressPoint;
@@ -434,6 +438,22 @@ namespace Win11Magnifier
 
         protected override void WndProc(ref Message m)
         {
+            // Native touch pointer messages need not be promoted to mouse clicks.
+            if (viewer.MangaMode && (m.Msg == 0x0246 || m.Msg == 0x0247 || m.Msg == 0x0245))
+            {
+                uint id=(uint)(m.WParam.ToInt64() & 0xffff); uint type;
+                if(GetPointerType(id,out type) && type==2)
+                {
+                    Point at=new Point(unchecked((short)(m.LParam.ToInt64() & 0xffff)),unchecked((short)((m.LParam.ToInt64() >> 16) & 0xffff)));
+                    if(m.Msg==0x0246){touchStart=at;touchId=id;}
+                    else if(touchStart.HasValue && touchId==id){
+                        Point start=touchStart.Value;
+                        if(Math.Abs(start.X-at.X)>28 || Math.Abs(start.Y-at.Y)>28)touchStart=null;
+                        else if(m.Msg==0x0247){touchStart=null;viewer.ReadMangaTouch(at);}
+                    }
+                    m.Result=IntPtr.Zero;return;
+                }
+            }
             // If the low-level hook owns a gesture, these messages are duplicates.
             if ((hookOwned || viewer.IsPreviewHookGestureActive) && (m.Msg == WM_MOUSEMOVE || m.Msg == WM_LBUTTONUP
                            || m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK))
@@ -1426,6 +1446,7 @@ namespace Win11Magnifier
 
         private WinMagApi.MagRect mangaSourceFrame;
         private bool mangaSourceValid;
+        internal void ReadMangaTouch(Point at) { if(globalOcr!=null)globalOcr.QueueMangaTap(at); }
         internal bool TryMangaSource(Point at, out Point source)
         {
             source=at;
