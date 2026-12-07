@@ -207,6 +207,37 @@ $samples=@(
 $detect=$compiled.GetMethod('FindPageBubbles',[Reflection.BindingFlags]'Static,NonPublic')
 $reader=Join-Path $root 'publish/ScreenReaderAssist.exe'
 if(-not(Test-Path -LiteralPath $reader)){return}
+function Invoke-MangaWorker([Drawing.Bitmap]$image) {
+  $memory=[IO.MemoryStream]::new()
+  try {
+    $image.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
+    $base64=[Convert]::ToBase64String($memory.ToArray())
+    $start=[Diagnostics.ProcessStartInfo]::new($reader,'--manga-ocr')
+    $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
+    $start.RedirectStandardInput=$true
+    $start.RedirectStandardOutput=$true
+    $start.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $proc=[Diagnostics.Process]::Start($start)
+    try {
+      $output=$proc.StandardOutput.ReadToEndAsync()
+      $proc.StandardInput.Write($base64); $proc.StandardInput.Close()
+      if(-not $proc.WaitForExit(30000)){$proc.Kill();throw 'OCR worker timeout'}
+      return @{text=$output.GetAwaiter().GetResult();code=$proc.ExitCode}
+    } finally {$proc.Dispose()}
+  } finally {$memory.Dispose()}
+}
+$known=[Drawing.Bitmap]::new(950,250,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$g=[Drawing.Graphics]::FromImage($known)
+$font=[Drawing.Font]::new('Yu Gothic',36,[Drawing.FontStyle]::Bold)
+try {
+  $g.Clear([Drawing.Color]::White)
+  $g.DrawString('あら、プレゼントが届いています。',$font,[Drawing.Brushes]::Black,24,42)
+  $g.DrawString('有用なものだといいですね。',$font,[Drawing.Brushes]::Black,24,132)
+  $check=Invoke-MangaWorker $known
+  if($check.code -ne 0 -or ($check.text -replace '\s','') -ne 'あら、プレゼントが届いています。有用なものだといいですね。'){throw ("Bundled manga worker known text mismatch: exit="+$check.code+" chars="+$check.text.Length)}
+  Write-Host 'PASS: bundled manga worker recognized the known Japanese image exactly.'
+}finally{$font.Dispose();$g.Dispose();$known.Dispose()}
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
@@ -228,14 +259,9 @@ foreach($url in $samples){
           try {
             $crop.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
             $base64=[Convert]::ToBase64String($memory.ToArray())
-            $start=[Diagnostics.ProcessStartInfo]::new($reader,'--manga-ocr')
-      $start.UseShellExecute=$false
-      $start.CreateNoWindow=$true
-      $start.RedirectStandardInput=$true
-      $start.RedirectStandardOutput=$true
-      $start.StandardOutputEncoding=[Text.Encoding]::UTF8
-      $proc=[Diagnostics.Process]::Start($start)
-      try { $output=$proc.StandardOutput.ReadToEndAsync(); $proc.StandardInput.Write($base64); $proc.StandardInput.Close(); if(-not $proc.WaitForExit(30000)){$proc.Kill();throw 'OCR worker timeout'}; $result=$output.GetAwaiter().GetResult(); $workerExit=$proc.ExitCode } finally {$proc.Dispose()}
+            $answer=Invoke-MangaWorker $crop
+            $result=$answer.text; $workerExit=$answer.code
+            Write-Host ("Manga crop worker exit="+$workerExit+" characters="+$result.Length)
             if($workerExit -eq 0 -and -not [string]::IsNullOrWhiteSpace(($result -join ''))){$read++}
           } finally {$crop.Dispose();$memory.Dispose()}
         }
