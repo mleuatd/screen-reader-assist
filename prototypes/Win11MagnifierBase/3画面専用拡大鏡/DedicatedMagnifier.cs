@@ -86,6 +86,9 @@ namespace Win11Magnifier
         internal static extern IntPtr WindowFromPoint(Point point);
 
         [DllImport("user32.dll")]
+        internal static extern short GetAsyncKeyState(int key);
+
+        [DllImport("user32.dll")]
         internal static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -357,6 +360,7 @@ namespace Win11Magnifier
         private bool hookOwned;
         private bool changed;
         private Point pressPoint;
+        private Point lastPosition;
         private float startZoom;
         private int startVoiceRate;
         private int appliedSteps;
@@ -371,22 +375,23 @@ namespace Win11Magnifier
             AssignHandle(childHwnd);
         }
 
-        private bool IsSecondClick(Point position)
+        private bool IsSecondClick(Point position, int ticks)
         {
             if (!firstClickCandidate) return false;
-            int elapsed = unchecked(Environment.TickCount - firstClickPressedTicks);
+            int elapsed = unchecked(ticks - firstClickPressedTicks);
             return MagnifierGestureMath.IsSecondClick(elapsed,
                 position.X - firstClickPoint.X, position.Y - firstClickPoint.Y,
-                SystemInformation.DoubleClickTime, SystemInformation.DoubleClickSize);
+                Math.Max(700, SystemInformation.DoubleClickTime), SystemInformation.DoubleClickSize);
         }
 
         internal bool IsHookGestureActive { get { return dragging && hookOwned; } }
 
         // Called only after a left down inside the native magnifier preview.
-        internal bool StartFromHook(Point at)
+        internal bool StartFromHook(Point at) { return StartFromHook(at, Environment.TickCount); }
+        internal bool StartFromHook(Point at, int ticks)
         {
-            if (dragging || !viewer.CanStartPreviewGesture(at)) return false;
-            BeginGesture(at, true);
+            if (dragging) return false;
+            BeginGesture(at, true, ticks);
             return true;
         }
 
@@ -405,16 +410,17 @@ namespace Win11Magnifier
             return true;
         }
 
-        private void BeginGesture(Point at, bool fromHook)
+        private void BeginGesture(Point at, bool fromHook, int ticks)
         {
             viewer.ActivateViewerFromPreview();
-            bool second = IsSecondClick(at);
+            bool second = IsSecondClick(at, ticks);
             firstClickCandidate = false;
             currentGesture = second && viewer.DragVoiceEnabled
                 ? Gesture.VoiceRate
                 : (viewer.DragZoomEnabled ? Gesture.Zoom : Gesture.None);
             pressPoint = at;
-            pressTicks = Environment.TickCount;
+            lastPosition = at;
+            pressTicks = ticks;
             appliedSteps = 0;
             changed = false;
             startZoom = viewer.DragStartZoom;
@@ -429,7 +435,7 @@ namespace Win11Magnifier
         protected override void WndProc(ref Message m)
         {
             // If the low-level hook owns a gesture, these messages are duplicates.
-            if (hookOwned && (m.Msg == WM_MOUSEMOVE || m.Msg == WM_LBUTTONUP
+            if ((hookOwned || viewer.IsPreviewHookGestureActive) && (m.Msg == WM_MOUSEMOVE || m.Msg == WM_LBUTTONUP
                            || m.Msg == WM_LBUTTONDOWN || m.Msg == WM_LBUTTONDBLCLK))
             {
                 m.Result = IntPtr.Zero;
@@ -437,6 +443,15 @@ namespace Win11Magnifier
             }
             switch (m.Msg)
             {
+                case 0x0100: // WM_KEYDOWN
+                case 0x0104: // WM_SYSKEYDOWN (F10)
+                    if (m.WParam.ToInt64() == (int)Keys.F10)
+                    {
+                        if ((m.LParam.ToInt64() & (1L << 30)) == 0) viewer.ToggleDrawer();
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+                    break;
                 case WM_NCHITTEST:
                     m.Result = new IntPtr(HTCLIENT);
                     return;
@@ -450,8 +465,8 @@ namespace Win11Magnifier
                     break;
                 case WM_LBUTTONDOWN:
                 case WM_LBUTTONDBLCLK:
-                    if (!dragging)
-                        BeginGesture(Cursor.Position, false);
+                    if (!dragging && viewer.CanStartPreviewGesture(Cursor.Position))
+                        BeginGesture(Cursor.Position, false, Environment.TickCount);
                     m.Result = IntPtr.Zero;
                     return;
                 case WM_MOUSEMOVE:
@@ -484,6 +499,7 @@ namespace Win11Magnifier
 
         private void ApplyDragPosition(Point at)
         {
+            lastPosition = at;
             int steps = MagnifierGestureMath.HorizontalSteps(at.X - pressPoint.X);
             if (steps == appliedSteps) return;
             appliedSteps = steps;
@@ -502,7 +518,7 @@ namespace Win11Magnifier
         private void FinishGesture(bool releasedNormally)
         {
             if (!dragging) return;
-            Point at = Cursor.Position;
+            Point at = lastPosition;
             bool clean = releasedNormally &&
                 Math.Abs(at.X - pressPoint.X) <= MAX_CLICK_MOVEMENT &&
                 Math.Abs(at.Y - pressPoint.Y) <= MAX_CLICK_MOVEMENT &&
@@ -526,6 +542,12 @@ namespace Win11Magnifier
         }
 
         internal bool IsDragging { get { return dragging; } }
+        internal void RecoverNativeInput(Point at, bool down)
+        {
+            if (!dragging || hookOwned) return;
+            ApplyDragPosition(at);
+            if (!down) FinishGesture(true);
+        }
 
         internal void Detach()
         {
@@ -632,10 +654,52 @@ namespace Win11Magnifier
         }
     }
 
+    // Separate owned top-level HWND: never hidden under the native layered magnifier.
+    internal sealed class DrawerWindow : Form
+    {
+        private readonly Panel panel;
+        private readonly Action toggle;
+        internal DrawerWindow(Panel controls, Action toggleMenu)
+        {
+            panel = controls; toggle = toggleMenu;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = panel.BackColor;
+            Controls.Add(panel);
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80; return cp; }
+        }
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.F10) { toggle(); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+        internal static Rectangle Clip(Rectangle client, Point offset, Size size)
+        {
+            return Rectangle.Intersect(client, new Rectangle(client.Left + offset.X, client.Top + offset.Y, size.Width, size.Height));
+        }
+        internal void Present(Form owner, Rectangle client, Point offset)
+        {
+            Rectangle visible = Clip(client, offset, panel.Size);
+            if (visible.Width <= 0 || visible.Height <= 0 || owner.WindowState == FormWindowState.Minimized)
+            { if (Visible) Hide(); return; }
+            if (Bounds != visible) Bounds = visible;
+            panel.Location = new Point(client.Left + offset.X - visible.Left, client.Top + offset.Y - visible.Top);
+            if (!Visible) Show(owner);
+        }
+    }
+
     internal sealed class DedicatedViewer : Form
     {
         private readonly Panel viewSpace;
         private readonly Panel controlDrawer;
+        private readonly DrawerWindow drawerWindow;
+        private Point drawerPosition;
         private readonly CheckBox pinDrawer;
         private bool drawerPinned;
         private bool drawerOpen;
@@ -678,6 +742,11 @@ namespace Win11Magnifier
 
         private IntPtr magHandle = IntPtr.Zero;
         private PreviewDragInput previewInput;
+        private bool previewHookClaimed;
+        private int previewHookPending;
+        private bool previousLeftDown;
+        private bool pollGesture;
+        private int hookReleaseObservedAt;
         private float zoom = 2.5f;
         private float appliedZoom = -1f;
         private bool frozen;
@@ -692,6 +761,7 @@ namespace Win11Magnifier
         private bool altLeftEnabled = false; // Alt+left often belongs to other apps
         private bool updatingDisplays;
         private bool closing;
+        private readonly bool uiTest;
         private string savedDevice = "";
         private bool hostExcluded;
         private bool trackingViewerTaskbar;
@@ -728,16 +798,21 @@ namespace Win11Magnifier
                 throw new InvalidOperationException(WinMagApi.LastErrorMessage("拡大用ウィンドウの作成に失敗しました"));
         }
 
-        public DedicatedViewer()
+        public DedicatedViewer() : this(false) { }
+
+        internal DedicatedViewer(bool testMode)
         {
+            uiTest = testMode;
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             settingsPath = Path.Combine(appData, "Win11MagnifierBase", "third-monitor-settings.txt");
-            LoadSettings();
-            int syncedRate;
-            if(SharedVoiceRate.TryRead(out syncedRate))voiceRate=syncedRate;
-            else SharedVoiceRate.Publish(voiceRate);
+            if (!uiTest) {
+                LoadSettings();
+                int syncedRate;
+                if(SharedVoiceRate.TryRead(out syncedRate))voiceRate=syncedRate;
+                else SharedVoiceRate.Publish(voiceRate);
+            }
 
-            Text = "3画面専用拡大鏡 v0.5 — F10：操作メニュー／1回ドラッグ：拡大／2回目ドラッグ：読み上げ速度";
+            Text = "3画面専用拡大鏡 v0.5.2 — F10：操作メニュー／1回ドラッグ：拡大／2回目ドラッグ：読み上げ速度";
             Font = new Font("Yu Gothic UI", 12f);
             BackColor = Color.FromArgb(17, 23, 35);
             ForeColor = Color.White;
@@ -983,15 +1058,14 @@ namespace Win11Magnifier
             controlDrawer.BackColor = Color.FromArgb(17, 23, 35);
             controlDrawer.Width = Math.Min(1020, Math.Max(350, ClientSize.Width));
             controlDrawer.Height = bar.Height + readingBar.Height + speechBar.Height + speechInputBar.Height + stateLabel.Height;
-            controlDrawer.Location = new Point(0, -controlDrawer.Height);
+            drawerPosition = new Point(0, -controlDrawer.Height);
             controlDrawer.Visible = true;
             controlDrawer.Controls.Add(stateLabel);
             controlDrawer.Controls.Add(speechBar);
             controlDrawer.Controls.Add(speechInputBar);
             controlDrawer.Controls.Add(readingBar);
             controlDrawer.Controls.Add(bar);
-            Controls.Add(controlDrawer);
-            controlDrawer.BringToFront();
+            drawerWindow = new DrawerWindow(controlDrawer, ToggleDrawer);
 
             pinDrawer = new CheckBox();
             pinDrawer.Text = "操作バーを固定";
@@ -1009,7 +1083,8 @@ namespace Win11Magnifier
 
             // A focused mouse-clicked button should NOT keep the drawer open
             // forever. Only intentional keyboard navigation retains focus.
-            KeyDown += delegate {
+            drawerWindow.KeyPreview = true;
+            drawerWindow.KeyDown += delegate {
                 if (controlDrawer.ContainsFocus)
                 {
                     drawerKeyboardMode = true;
@@ -1036,21 +1111,23 @@ namespace Win11Magnifier
             followTimer.Tick += delegate { TickFollow(); };
             drawerTimer = new Timer();
             drawerTimer.Interval = 40;
-            drawerTimer.Tick += delegate { UpdateDrawer(Cursor.Position); };
+            drawerTimer.Tick += delegate { PollPreviewInput(); UpdateDrawer(Cursor.Position); };
             voiceSyncTimer = new Timer();
             voiceSyncTimer.Interval = 350;
             voiceSyncTimer.Tick += delegate {
                 int incoming;
-                if(SharedVoiceRate.TryRead(out incoming) && incoming != voiceRate)
+                if(!voicePreviewActive && SharedVoiceRate.TryRead(out incoming) && incoming != voiceRate)
                     SetVoiceRate(incoming,false);
             };
 
-            Shown += delegate { drawerTimer.Start(); StartViewer(); };
+            Shown += delegate { LayoutDrawer(); if (!uiTest) { drawerTimer.Start(); StartViewer(); } };
             FormClosing += delegate { ShutdownViewer(); };
             SizeChanged += delegate { ResizeMagnifier(); };
-            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
-            try { SystemEvents.PowerModeChanged += OnPowerModeChanged; powerEventsRegistered = true; }
-            catch (Exception) { WriteRenderDiagnostic("power-notification-unavailable"); }
+            if (!uiTest) {
+                SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+                try { SystemEvents.PowerModeChanged += OnPowerModeChanged; powerEventsRegistered = true; }
+                catch (Exception) { WriteRenderDiagnostic("power-notification-unavailable"); }
+            }
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1079,35 +1156,33 @@ namespace Win11Magnifier
             }
             if (keyData == Keys.F10 && controlDrawer != null && !closing)
             {
-                if (drawerOpen && drawerPinned)
-                {
-                    pinDrawer.Checked = false;
-                    drawerOpen = false;
-                }
-                else
-                {
-                    if (!drawerOpen)
-                    {
-                        drawerSide = DrawerSide.Top;
-                        drawerAnchor = ClientSize.Width / 2;
-                        controlDrawer.Location = DrawerMath.Target(ClientSize,
-                            controlDrawer.Size, drawerSide, drawerAnchor, false);
-                    }
-                    drawerOpen = true;
-                    pinDrawer.Checked = true;
-                    lastDrawerInteraction = Environment.TickCount;
-                    RaiseDrawer();
-                }
+                ToggleDrawer();
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
+        internal void ToggleDrawer()
+        {
+            if (closing || IsDisposed) return;
+            if (drawerOpen && drawerPinned)
+            { pinDrawer.Checked = false; drawerOpen = false; }
+            else
+            {
+                if (!drawerOpen) { drawerSide = DrawerSide.Top; drawerAnchor = ClientSize.Width / 2; }
+                drawerOpen = true;
+                pinDrawer.Checked = true;
+                lastDrawerInteraction = Environment.TickCount;
+            }
+            drawerPosition = DrawerMath.Target(ClientSize, controlDrawer.Size, drawerSide, drawerAnchor, drawerOpen);
+            drawerMoving = false;
+            RaiseDrawer();
+        }
+
         private void RaiseDrawer()
         {
-            controlDrawer.BringToFront();
-            if (controlDrawer.IsHandleCreated && magHandle != IntPtr.Zero)
-                WinMagApi.SetWindowPos(controlDrawer.Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0013u);
+            if (drawerWindow == null || drawerWindow.IsDisposed) return;
+            drawerWindow.Present(this, RectangleToScreen(ClientRectangle), drawerPosition);
         }
 
         private Button MakeButton(string caption, string accessibleName, int width)
@@ -1187,7 +1262,7 @@ namespace Win11Magnifier
                 // Native Magnifier is a separate child HWND, so ordinary Panel
                 // MouseDown/MouseMove handlers would never receive its input.
                 previewInput = new PreviewDragInput(this, magHandle);
-                controlDrawer.BringToFront();
+                RaiseDrawer();
                 ApplyZoom(zoom);
                 ResizeMagnifier();
                 TickFollow();
@@ -1276,14 +1351,15 @@ namespace Win11Magnifier
             {
                 Point hidden = DrawerMath.Target(ClientSize, controlDrawer.Size,
                     drawerSide, drawerAnchor, false);
-                controlDrawer.Location = hidden;
+                drawerPosition = hidden;
             }
         }
 
         private void UpdateDrawer(Point cursor)
         {
             if (controlDrawer == null || controlDrawer.IsDisposed ||
-                IsDisposed || closing || WindowState == FormWindowState.Minimized) return;
+                IsDisposed || closing) return;
+            if (WindowState == FormWindowState.Minimized) { drawerWindow.Hide(); return; }
             if (cursor != lastDrawerPointer)
             {
                 drawerKeyboardMode = false;
@@ -1295,8 +1371,7 @@ namespace Win11Magnifier
                 cursor, client, screen.Bounds, SystemInformation.VirtualScreen,
                 Control.MouseButtons != MouseButtons.None,
                 WindowState == FormWindowState.Maximized);
-            bool inside = controlDrawer.RectangleToScreen(controlDrawer.ClientRectangle).Contains(cursor)
-                          && controlDrawer.Visible && drawerOpen;
+            bool inside = drawerWindow.Visible && drawerWindow.Bounds.Contains(cursor) && drawerOpen;
             int now = Environment.TickCount;
             if (drawerPinned || inside)
             {
@@ -1311,7 +1386,7 @@ namespace Win11Magnifier
                     drawerSide = side;
                     Point local = PointToClient(cursor);
                     drawerAnchor = side == DrawerSide.Top ? local.X : local.Y;
-                    controlDrawer.Location = DrawerMath.Target(ClientSize,
+                    drawerPosition = DrawerMath.Target(ClientSize,
                         controlDrawer.Size, drawerSide, drawerAnchor, false);
                 }
                 drawerOpen = true;
@@ -1335,12 +1410,12 @@ namespace Win11Magnifier
 
             Point target = DrawerMath.Target(ClientSize, controlDrawer.Size,
                 drawerSide, drawerAnchor, drawerOpen);
-            Point at = controlDrawer.Location;
+            Point at = drawerPosition;
             int x = DrawerMath.Approach(at.X, target.X);
             int y = DrawerMath.Approach(at.Y, target.Y);
             drawerMoving = x != target.X || y != target.Y;
-            if (at.X != x || at.Y != y) controlDrawer.Location = new Point(x, y);
-            if (drawerOpen || drawerMoving) RaiseDrawer();
+            drawerPosition = new Point(x, y);
+            RaiseDrawer();
         }
 
         private Rectangle ViewRectangleInForm()
@@ -1376,33 +1451,85 @@ namespace Win11Magnifier
         }
         internal bool CanStartPreviewGesture(Point screenPoint)
         {
-            if (closing || IsDisposed || magHandle == IntPtr.Zero ||
+            if (closing || IsDisposed || (!uiTest && magHandle == IntPtr.Zero) ||
                 WindowState == FormWindowState.Minimized || !Visible ||
                 !(dragZoomEnabled || dragVoiceEnabled)) return false;
             if (largeControlsWindow != null && largeControlsWindow.Visible &&
                 largeControlsWindow.Bounds.Contains(screenPoint)) return false;
             // The low-level preview hook must not swallow clicks on the
             // overlaid drawer, including while it is animating closed.
-            if ((drawerOpen || drawerMoving) && controlDrawer.Visible &&
-                controlDrawer.RectangleToScreen(controlDrawer.ClientRectangle).Contains(screenPoint)) return false;
+            if (drawerWindow.Visible && drawerWindow.Bounds.Contains(screenPoint)) return false;
             IntPtr hit = WinMagApi.WindowFromPoint(screenPoint);
             if (hit == IntPtr.Zero || WinMagApi.GetAncestor(hit, 2) != Handle) return false;
-            return viewSpace.RectangleToScreen(viewSpace.ClientRectangle).Contains(screenPoint);
+            return RectangleToScreen(ViewRectangleInForm()).Contains(screenPoint);
         }
 
-        internal bool IsPreviewHookGestureActive {
-            get { return previewInput != null && previewInput.IsHookGestureActive; }
-        }
+        internal bool IsPreviewHookGestureActive { get { return previewHookClaimed; } }
 
+        // Do not call rendering, disk I/O or SAPI from the low-level hook.
+        // Windows can silently remove a slow hook. Queue the accepted events
+        // on the UI thread in their original order.
         internal bool ForwardPreviewMouse(int msg, Point screenPoint)
         {
-            if (previewInput == null) return false;
-            if (msg == 0x0201) return previewInput.StartFromHook(screenPoint);
-            if (msg == 0x0200) return previewInput.MoveFromHook(screenPoint);
-            if (msg == 0x0202) return previewInput.EndFromHook(screenPoint);
-            return false;
+            if (previewInput == null || closing || !IsHandleCreated) return false;
+            if (msg == 0x0201)
+            {
+                if (previewHookClaimed || pollGesture || (previewHookPending == 0 && previewInput.IsDragging) || !CanStartPreviewGesture(screenPoint)) return false;
+                previewHookClaimed = true;
+            }
+            else if (!previewHookClaimed || (msg != 0x0200 && msg != 0x0202)) return false;
+            if (msg == 0x0200) return true; // coalesced by PollPreviewInput; release carries final position
+            if (msg == 0x0202) { previewHookClaimed = false; hookReleaseObservedAt = 0; }
+            int eventTicks = Environment.TickCount;
+            previewHookPending++;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate {
+                    try {
+                        if (closing || previewInput == null) return;
+                        if (msg == 0x0201) previewInput.StartFromHook(screenPoint, eventTicks);
+                        else if (msg == 0x0200) previewInput.MoveFromHook(screenPoint);
+                        else previewInput.EndFromHook(screenPoint);
+                    }
+                    finally { previewHookPending--; }
+                });
+            }
+            catch (InvalidOperationException) { previewHookPending--; previewHookClaimed = false; return false; }
+            return true;
         }
 
+        private static bool KeyHeld(int key) { return (WinMagApi.GetAsyncKeyState(key) & 0x8000) != 0; }
+
+        // Fallback when the native child or global hook loses input. Never
+        // begin a gesture outside this viewer or interfere with other apps.
+        private void PollPreviewInput()
+        {
+            bool down = KeyHeld(1);
+            bool newPress = down && !previousLeftDown;
+            previousLeftDown = down;
+            if (previewInput == null || closing || previewHookPending != 0) return;
+            Point at = Cursor.Position;
+            if (previewHookClaimed)
+            {
+                if (down) { hookReleaseObservedAt = 0; previewInput.MoveFromHook(at); return; }
+                if (hookReleaseObservedAt == 0) { hookReleaseObservedAt = Environment.TickCount; return; }
+                if (unchecked(Environment.TickCount - hookReleaseObservedAt) < 120) return;
+                previewHookClaimed = false;
+                hookReleaseObservedAt = 0;
+                previewInput.EndFromHook(at);
+            }
+            if (pollGesture)
+            {
+                if (down) previewInput.MoveFromHook(at);
+                else { pollGesture = false; previewInput.EndFromHook(at); }
+                return;
+            }
+            if (previewInput.IsDragging) { previewInput.RecoverNativeInput(at, down); return; }
+            if (newPress && !previewInput.IsDragging && !KeyHeld(0x12) &&
+                !KeyHeld(0x11) && !KeyHeld(0x5b) && !KeyHeld(0x5c) &&
+                CanStartPreviewGesture(at))
+                pollGesture = previewInput.StartFromHook(at);
+        }
 
         // Gesture settings are persisted once on mouse release to avoid disk churn.
         internal float DragStartZoom { get { return zoom; } }
@@ -1595,7 +1722,7 @@ namespace Win11Magnifier
         }
         internal void CommitPreviewDragGesture() {
             SaveSettings();
-            SharedVoiceRate.Publish(voiceRate);
+            if (!uiTest) SharedVoiceRate.Publish(voiceRate);
         }
 
         internal void ReportOcrStatus(string message)
@@ -1611,7 +1738,7 @@ namespace Win11Magnifier
             IntPtr hit = WinMagApi.WindowFromPoint(at);
             if (hit == IntPtr.Zero) return false;
             IntPtr root = WinMagApi.GetAncestor(hit, 2);
-            if (root == Handle) return false;
+            if (root == Handle || (drawerWindow.IsHandleCreated && root == drawerWindow.Handle)) return false;
             if (largeControlsWindow != null && largeControlsWindow.IsHandleCreated &&
                 root == largeControlsWindow.Handle) return false;
             return true;
@@ -1684,7 +1811,7 @@ namespace Win11Magnifier
             if (persist)
             {
                 SaveSettings();
-                SharedVoiceRate.Publish(voiceRate);
+                if (!uiTest) SharedVoiceRate.Publish(voiceRate);
             }
             return true;
         }
@@ -1896,7 +2023,7 @@ namespace Win11Magnifier
                     " を" + effectiveZoom.ToString("0.##", CultureInfo.InvariantCulture) +
                     "倍で表示・" + status +
                     (effectiveZoom > zoom + 0.01f ? "（画面サイズに合わせ倍率自動補正）" : "") +
-                    "。1回ドラッグ＝拡大±10％ポイント／48px。2回目を押し続けてドラッグ＝音声速度±1段階／48px。元画面へのクリック送信なし。");
+                    "。1回ドラッグ＝拡大±10％ポイント／24px。2回目を押し続けてドラッグ＝音声速度±1段階／24px。元画面へのクリック送信なし。");
             }
             catch (Exception e) { FailAndStop(e); }
         }
@@ -1932,6 +2059,7 @@ namespace Win11Magnifier
 
         private void WriteRenderDiagnostic(string name)
         {
+            if (uiTest) return;
             // No pixel data, URLs, titles, recognized text or pointer positions.
             try
             {
@@ -2088,6 +2216,7 @@ namespace Win11Magnifier
 
         private void SaveSettings()
         {
+            if (uiTest) return;
             try
             {
                 string folder = Path.GetDirectoryName(settingsPath);
@@ -2125,13 +2254,15 @@ namespace Win11Magnifier
                 globalOcr.Dispose();
                 globalOcr = null;
             }
-            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+            if (previewInput != null) { previewInput.Detach(); previewInput = null; }
+            if (!uiTest) SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             if (powerEventsRegistered) SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             WriteRenderDiagnostic("viewer-close");
             followTimer.Stop();
             followTimer.Dispose();
             drawerTimer.Stop();
             drawerTimer.Dispose();
+            if (!drawerWindow.IsDisposed) { drawerWindow.Close(); drawerWindow.Dispose(); }
             voiceSyncTimer.Stop();
             voiceSyncTimer.Dispose();
             voicePreviewActive = false;
@@ -2148,11 +2279,6 @@ namespace Win11Magnifier
                 try { speechSynth.SpeakAsyncCancelAll(); } catch { }
                 try { speechSynth.Dispose(); } catch { }
                 speechSynth = null;
-            }
-            if (previewInput != null)
-            {
-                previewInput.Detach();
-                previewInput = null;
             }
             if (magHandle != IntPtr.Zero)
             {
