@@ -1,11 +1,78 @@
 using System;
 using System.Drawing;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
 namespace Win11Magnifier {
     public static class DrawerRegression {
         private static int checks;
         private static void Check(bool ok, string label) {
             if (!ok) throw new Exception("Drawer test failed: " + label);
             checks++;
+        }
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wp, IntPtr lp);
+        private static FieldInfo Field(string name) {
+            return typeof(DedicatedViewer).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+        }
+        private static void TestWindow() {
+            using (DedicatedViewer viewer = new DedicatedViewer(true)) {
+                viewer.Location = new Point(25,25);
+                viewer.Show();
+                Application.DoEvents();
+                Panel view = (Panel)Field("viewSpace").GetValue(viewer);
+                Panel controls = (Panel)Field("controlDrawer").GetValue(viewer);
+                DrawerWindow drawer = (DrawerWindow)Field("drawerWindow").GetValue(viewer);
+                Check(!drawer.Visible, "real drawer initially hidden");
+                Rectangle client = viewer.RectangleToScreen(viewer.ClientRectangle);
+                Point top = new Point(client.Left + client.Width/2, client.Top+1);
+                MethodInfo update = typeof(DedicatedViewer).GetMethod("UpdateDrawer", BindingFlags.Instance|BindingFlags.NonPublic);
+                for (int i=0; i<120; i++) update.Invoke(viewer, new object[]{top});
+                Application.DoEvents();
+                Check(drawer.Visible && drawer.Owner==viewer, "actual edge opens owned window");
+                Check(WinMagApi.GetAncestor(drawer.Handle,2)==drawer.Handle, "drawer is independent top-level HWND");
+                Check(drawer.Contains(controls) && controls.Visible, "drawer contains visible controls");
+                Check(client.Contains(drawer.Bounds), "drawer stays within viewer");
+                PreviewDragInput input = new PreviewDragInput(viewer, view.Handle);
+                Field("previewInput").SetValue(viewer,input);
+                try {
+                    SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
+                    Check(((bool)Field("drawerPinned").GetValue(viewer)), "F10 native preview route pins menu");
+                    SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
+                    Check(!drawer.Visible, "second F10 hides");
+                    SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
+                    Check(drawer.Visible, "native F10 reopens from hidden");
+                    Button plus = (Button)Field("plusButton").GetValue(viewer);
+                    plus.PerformClick();
+                    Check(Math.Abs(viewer.DragStartZoom-3.0f)<0.001f,"real menu plus button changes zoom");
+                    SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
+                    Point p = new Point(client.Left + 70, client.Bottom - 100);
+                    // Real hook dispatcher and queued UI work; no physical mouse injection.
+                    Check(viewer.ForwardPreviewMouse(0x0201,p), "preview down accepted");
+                    Check(viewer.ForwardPreviewMouse(0x0200,new Point(p.X+48,p.Y)), "preview move accepted");
+                    Check(viewer.ForwardPreviewMouse(0x0202,new Point(p.X+48,p.Y)), "preview release accepted");
+                    Application.DoEvents();
+                    Check(Math.Abs(viewer.DragStartZoom-3.2f)<0.001f && !input.IsDragging, "queued gesture updates zoom and releases");
+                    Check(input.StartFromHook(p,1000) && input.EndFromHook(p), "first click");
+                    Check(input.StartFromHook(p,1400), "second press");
+                    Check((bool)Field("voicePreviewActive").GetValue(viewer), "voice sample mode begins");
+                    Check(input.MoveFromHook(new Point(p.X+48,p.Y)), "voice drag");
+                    Check(viewer.DragStartVoiceRate==2 && Math.Abs(viewer.DragStartZoom-3.2f)<0.001f, "voice +2 independent of zoom");
+                    input.MoveFromHook(new Point(p.X-48,p.Y));
+                    Check(viewer.DragStartVoiceRate==-2, "voice negative direction");
+                    input.EndFromHook(new Point(p.X-48,p.Y));
+                    Check(!(bool)Field("voicePreviewActive").GetValue(viewer) && !input.IsDragging, "voice mode ends on release");
+                    ((CheckBox)Field("dragToggle").GetValue(viewer)).Checked=false;
+                    input.StartFromHook(p,3000); input.EndFromHook(new Point(p.X+72,p.Y));
+                    Check(Math.Abs(viewer.DragStartZoom-3.2f)<0.001f,"disabled zoom gesture unchanged");
+                    ((CheckBox)Field("dragVoiceToggle").GetValue(viewer)).Checked=false;
+                    input.StartFromHook(p,4000); input.EndFromHook(p);
+                    input.StartFromHook(p,4200); input.EndFromHook(new Point(p.X+72,p.Y));
+                    Check(viewer.DragStartVoiceRate==-2,"disabled voice gesture unchanged");
+                } finally { input.Detach(); Field("previewInput").SetValue(viewer,null); }
+                viewer.Close(); Application.DoEvents();
+                Check(drawer.IsDisposed,"drawer closes with owner");
+            }
         }
         public static int Run() {
             checks=0;
@@ -80,6 +147,7 @@ namespace Win11Magnifier {
             Check(!recovery.TryAutomatic(25002,25),"expired recovery stays disarmed");
             recovery.Resume(int.MaxValue-1000);
             Check(recovery.TryAutomatic(unchecked(int.MaxValue+1001),25),"timer wrap");
+            TestWindow();
             return checks;
         }
     }

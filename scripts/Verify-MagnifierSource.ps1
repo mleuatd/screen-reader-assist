@@ -1,5 +1,5 @@
 ﻿#Requires -Version 5.1
-# Run in 64-bit Windows PowerShell 5.1. Compile-only: do not open a GUI.
+# Run in 64-bit Windows PowerShell 5.1. Includes a real WinForms window test and simulated input dispatch.
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 $source=Join-Path $root 'prototypes/Win11MagnifierBase'
@@ -192,8 +192,8 @@ $wideClient=[System.Drawing.Rectangle]::new(0,0,1920,1080)
 $seamPointer=[System.Drawing.Point]::new(1918,480)
 $seam=$reveal.Invoke($null,@($seamPointer,$wideClient,$centerScreen,$desktop,$false))
 if($seam.ToString() -ne 'None') {throw 'Interior display seam activated side drawer'}
-# No C# WinForms GUI launch is performed by this test job.
+# A real WinForms drawer and message dispatch test follows the geometry tests.
 Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag suppression, hide and slide math.'
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
 
-Write-Host ('PASS: hover and drawer regressions: ' + [Win11Magnifier.DrawerRegression]::Run())
+Write-Host ('PASS: hover, drawer and Windows UI/input regressions: ' + [Win11Magnifier.DrawerRegression]::Run())
