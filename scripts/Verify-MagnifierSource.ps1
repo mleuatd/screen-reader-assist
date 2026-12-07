@@ -197,3 +197,52 @@ Write-Host 'PASS: left/right/top reveal, negative monitor coordinates, drag supp
 Write-Host 'PASS: 24px horizontal steps, negative drag direction and edge thresholds verified.'
 
 Write-Host ('PASS: hover, drawer and Windows UI/input regressions: ' + [Win11Magnifier.DrawerRegression]::Run())
+
+# Public publisher/library samples are downloaded only by CI, never
+# shipped or saved by the application. No full text in public logs.
+$samples=@(
+  'https://www.kodomo.go.jp/jcl/e/section2/img/image02_30.jpg',
+  'https://tezukaosamu.net/en/manga/img/m0469/m0469_01.jpg'
+)
+$detect=$compiled.GetMethod('FindPageBubbles',[Reflection.BindingFlags]'Static,NonPublic')
+$reader=Join-Path $root 'publish/ScreenReaderAssist.exe'
+if(-not(Test-Path -LiteralPath $reader)){return}
+$successfulDownloads=0
+foreach($url in $samples){
+  $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $tmp -TimeoutSec 30
+    $successfulDownloads++
+    $original=[Drawing.Bitmap]::new($tmp)
+    try {
+      $bmp=[Drawing.Bitmap]::new($original.Width,$original.Height,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+      $g=[Drawing.Graphics]::FromImage($bmp)
+      try { $g.DrawImageUnscaled($original,0,0) } finally { $g.Dispose() }
+      try {
+        $regions=$detect.Invoke($null,@($bmp))
+        Write-Host ("Manga sample: "+$url+" candidates="+$regions.Count)
+        $read=0
+        foreach($region in ($regions | Select-Object -First 4)){
+          $crop=$bmp.Clone($region,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+          $memory=[IO.MemoryStream]::new()
+          try {
+            $crop.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
+            $base64=[Convert]::ToBase64String($memory.ToArray())
+            $start=[Diagnostics.ProcessStartInfo]::new($reader,'--manga-ocr')
+      $start.UseShellExecute=$false
+      $start.CreateNoWindow=$true
+      $start.RedirectStandardInput=$true
+      $start.RedirectStandardOutput=$true
+      $start.StandardOutputEncoding=[Text.Encoding]::UTF8
+      $proc=[Diagnostics.Process]::Start($start)
+      try { $output=$proc.StandardOutput.ReadToEndAsync(); $proc.StandardInput.Write($base64); $proc.StandardInput.Close(); if(-not $proc.WaitForExit(30000)){$proc.Kill();throw 'OCR worker timeout'}; $result=$output.GetAwaiter().GetResult(); $workerExit=$proc.ExitCode } finally {$proc.Dispose()}
+            if($workerExit -eq 0 -and -not [string]::IsNullOrWhiteSpace(($result -join ''))){$read++}
+          } finally {$crop.Dispose();$memory.Dispose()}
+        }
+        Write-Host ("OCR non-empty regions (up to 4): "+$read+"; this does not certify transcription accuracy.")
+      } finally {$bmp.Dispose()}
+    } finally {$original.Dispose()}
+  } catch { Write-Warning ("Manga sample unavailable or evaluation failed: "+$_.Exception.Message) }
+  finally { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
+}
+Write-Host ("Manga samples downloaded: "+$successfulDownloads)
