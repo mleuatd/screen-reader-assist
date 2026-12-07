@@ -1,12 +1,10 @@
 ﻿# Windows PowerShell 5.1 only. Offline Japanese OCR using Windows.Media.Ocr.
-# Receives a temporary screen-capture PNG and writes UTF-8 OCR text.
-# No cloud connection, clipboard access, or third-party engine required.
-param(
-    [Parameter(Mandatory=$true)][string]$ImagePath,
-    [Parameter(Mandatory=$true)][string]$TextPath,
-    [Parameter(Mandatory=$true)][string]$ErrorPath
-)
+# Input: Base64 PNG over stdin. Output: UTF-8 text over stdout.
+# No image or transcription files, cloud connections or clipboard access.
+param([int]$HoverX=-1,[int]$HoverY=-1)
 $ErrorActionPreference = 'Stop'
+[Console]::InputEncoding=[Text.Encoding]::UTF8
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 try {
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
     $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
@@ -32,7 +30,10 @@ try {
         $method = $awaiter.MakeGenericMethod($ResultType)
         $method.Invoke($null, @($AsyncOperation)).GetResult()
     }
-    $stream = [IO.File]::OpenRead($ImagePath)
+    $inputData=[Console]::In.ReadToEnd()
+    if([string]::IsNullOrWhiteSpace($inputData)){throw 'OCRの画像がありません。'}
+    $bytes=[Convert]::FromBase64String($inputData)
+    $stream = [IO.MemoryStream]::new($bytes,$false)
     $random = $null
     $bitmap = $null
     try {
@@ -40,17 +41,33 @@ try {
         $decoder = AwaitWinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($random)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bitmap = AwaitWinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $result = AwaitWinRT ($ocr.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-        $text = (($result.Lines | ForEach-Object { $_.Text }) -join "`n").Trim()
-        [IO.File]::WriteAllText($TextPath, $text, [Text.UTF8Encoding]::new($false))
+        if ($HoverX -ge 0 -and $HoverY -ge 0) {
+            # Prefer the line nearest the pointer, not unrelated nearby text.
+            $best=$null; $bestDistance=24.0
+            foreach($line in $result.Lines) {
+                foreach($word in $line.Words) {
+                    $r=$word.BoundingRect
+                    $dx=[Math]::Max(0.0,[Math]::Max($r.X-$HoverX,$HoverX-($r.X+$r.Width)))
+                    $dy=[Math]::Max(0.0,[Math]::Max($r.Y-$HoverY,$HoverY-($r.Y+$r.Height)))
+                    $distance=[Math]::Sqrt($dx*$dx+$dy*$dy)
+                    if($distance -lt $bestDistance) {$best=$line; $bestDistance=$distance}
+                }
+            }
+            $text=if($null -ne $best){$best.Text.Trim()}else{''}
+        } else {
+            $text = (($result.Lines | ForEach-Object { $_.Text }) -join "`n").Trim()
+        }
+        [Console]::Out.Write($text)
     }
     finally {
         if ($null -ne $bitmap) { $bitmap.Dispose() }
         if ($null -ne $random) { $random.Dispose() }
         if ($null -ne $stream) { $stream.Dispose() }
+        [Array]::Clear($bytes,0,$bytes.Length)
     }
     exit 0
 }
 catch {
-    try { [IO.File]::WriteAllText($ErrorPath, $_.Exception.Message, [Text.UTF8Encoding]::new($false)) } catch {}
+    [Console]::Error.Write($_.Exception.Message)
     exit 1
 }
