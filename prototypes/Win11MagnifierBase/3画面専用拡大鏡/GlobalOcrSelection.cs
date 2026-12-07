@@ -745,12 +745,16 @@ namespace Win11Magnifier
                     for(int x=0;x<w;x++) light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;
                 }
             } finally { bmp.UnlockBits(bits); }
+            int[] q=new int[w*h];
+            // A click on a glyph may first find a tiny enclosed white counter.
+            // Discard that connected component and continue looking for the balloon.
+            for(int attempt=0;attempt<64;attempt++) {
             int seed=-1;
             for(int r=0;r<=25 && seed<0;r++) for(int y=Math.Max(0,at.Y-r);y<=Math.Min(h-1,at.Y+r)&&seed<0;y++)
                 for(int x=Math.Max(0,at.X-r);x<=Math.Min(w-1,at.X+r);x++)
                     if(light[y*w+x]){seed=y*w+x;break;}
             if(seed<0)return Rectangle.Empty;
-            int[] q=new int[w*h]; int head=0,tail=1; q[0]=seed; light[seed]=false;
+            int head=0,tail=1; q[0]=seed; light[seed]=false;
             int l=seed%w,rgt=l,t=seed/w,b=t;
             while(head<tail){
                 int p=q[head++],x=p%w,y=p/w;
@@ -759,10 +763,12 @@ namespace Win11Magnifier
                 int[] n={p-1,p+1,p-w,p+w};
                 foreach(int j in n) if(light[j]){light[j]=false;q[tail++]=j;}
             }
-            if(rgt-l<20||b-t<20||at.X<l-5||at.X>rgt+5||at.Y<t-5||at.Y>b+5)return Rectangle.Empty;
+            if(rgt-l<20||b-t<20||at.X<l-5||at.X>rgt+5||at.Y<t-5||at.Y>b+5)continue;
             interior=new bool[w*h];
             for(int i=0;i<tail;i++)interior[q[i]]=true;
             return Rectangle.FromLTRB(l,t,rgt+1,b+1);
+            }
+            return Rectangle.Empty;
         }
 
         // Preserve the text inside the actual connected white region, rather
