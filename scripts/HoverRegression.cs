@@ -43,6 +43,12 @@ namespace Win11Magnifier {
                     SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
                     Check(drawer.Visible, "native F10 reopens from hidden");
                     Button plus = (Button)Field("plusButton").GetValue(viewer);
+                    Check(plus.Font.Size >= 44f,"large menu font");
+                    CheckBox manga = (CheckBox)Field("mangaToggle").GetValue(viewer);
+                    manga.Checked=true;
+                    Check(viewer.MangaMode && manga.BackColor==Color.Yellow,"yellow manga mode");
+                    manga.Checked=false;
+                    Check(!viewer.MangaMode,"manga mode off");
                     plus.PerformClick();
                     Check(Math.Abs(viewer.DragStartZoom-3.0f)<0.001f,"real menu plus button changes zoom");
                     SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
@@ -147,6 +153,22 @@ namespace Win11Magnifier {
             Check(!recovery.TryAutomatic(25002,25),"expired recovery stays disarmed");
             recovery.Resume(int.MaxValue-1000);
             Check(recovery.TryAutomatic(unchecked(int.MaxValue+1001),25),"timer wrap");
+            using (Bitmap bmp = new Bitmap(800,600,System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(bmp)) {
+                g.Clear(Color.Gray);
+                Random rng = new Random(42);
+                for(int i=0;i<12;i++){
+                    g.Clear(Color.Gray);
+                    int x=rng.Next(30,350),y=rng.Next(30,250),w=rng.Next(100,230),h=rng.Next(100,230);
+                    Rectangle expected=new Rectangle(x,y,w,h);
+                    if(i%2==0) g.FillEllipse(Brushes.White,expected); else g.FillRectangle(Brushes.White,expected);
+                    g.FillRectangle(Brushes.Black,x+w/2-3,y+h/2-3,6,6);
+                    Rectangle actual=GlobalOcrSelection.FindMangaBubble(bmp,new Point(x+w/2,y+h/2));
+                    Check(Math.Abs(actual.X-x)<=3 && Math.Abs(actual.Y-y)<=3 && Math.Abs(actual.Width-w)<=4 && Math.Abs(actual.Height-h)<=4,"random bubble geometry "+i);
+                }
+                g.Clear(Color.White);
+                Check(GlobalOcrSelection.FindMangaBubble(bmp,new Point(400,300)).IsEmpty,"reject white page background");
+            }
             TestWindow();
             return checks;
         }
