@@ -337,6 +337,47 @@ try {
   $server.StandardInput.Close()
   if(-not $server.WaitForExit(5000)){throw 'Persistent OCR did not terminate on pipe close'}
 }finally{if(-not $server.HasExited){$server.Kill()};$server.Dispose();$serverFont.Dispose()}
+# A stair-step balloon: the high right column and lower left columns
+# share one interior; unrelated ink in both rectangular cutouts must disappear.
+$step=[Drawing.Bitmap]::new(650,650,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$sg=[Drawing.Graphics]::FromImage($step)
+$sf=[Drawing.Font]::new('Yu Gothic',27,[Drawing.FontStyle]::Bold)
+try {
+  $sg.Clear([Drawing.Color]::White)
+  $points=[Drawing.Point[]]@(
+    [Drawing.Point]::new(330,30),[Drawing.Point]::new(440,30),
+    [Drawing.Point]::new(440,230),[Drawing.Point]::new(320,230),
+    [Drawing.Point]::new(320,480),[Drawing.Point]::new(60,480),
+    [Drawing.Point]::new(60,180),[Drawing.Point]::new(330,180))
+  $sg.DrawPolygon([Drawing.Pens]::Black,$points)
+  $sg.FillRectangle([Drawing.Brushes]::Black,90,65,120,45)
+  $sg.FillRectangle([Drawing.Brushes]::Black,355,300,70,60)
+  $texts=@('くそ','なんか','弱点とか','ないのかな')
+  $xs=@(355,245,155,75)
+  for($col=0;$col -lt $texts.Count;$col++){
+    $chars=$texts[$col].ToCharArray()
+    $startY=if($col -eq 0){55}else{195}
+    for($i=0;$i -lt $chars.Length;$i++){
+      $sg.DrawString([string]$chars[$i],$sf,[Drawing.Brushes]::Black,$xs[$col],$startY+48*$i)
+    }
+  }
+  $cropMethod=$compiled.GetMethod('CropMangaBubble',[Reflection.BindingFlags]'Static,NonPublic')
+  foreach($pt in @([Drawing.Point]::new(420,100),[Drawing.Point]::new(100,420))){
+    $argsCrop=@($step,$pt,[Drawing.Rectangle]::Empty)
+    $masked=$cropMethod.Invoke($null,$argsCrop)
+    $region=$argsCrop[2]
+    if($null -eq $masked){throw 'Stepped balloon was not detected'}
+    try{
+      foreach($outside in @([Drawing.Point]::new(150,80),[Drawing.Point]::new(380,320))){
+        $pixel=$masked.GetPixel($outside.X-$region.X,$outside.Y-$region.Y)
+        if($pixel.R -ne 255){throw 'Ink outside stepped balloon leaked into OCR'}
+      }
+      $answer=Invoke-MangaWorker $masked
+      if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne 'くそなんか弱点とかないのかな'){throw ("Stepped balloon OCR mismatch (synthetic): "+$answer.text)}
+    }finally{$masked.Dispose()}
+  }
+  Write-Host 'PASS: stepped balloon masks exterior ink, all four columns read in order from either end.'
+}finally{$sf.Dispose();$sg.Dispose();$step.Dispose()}
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
