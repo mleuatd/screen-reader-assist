@@ -38,8 +38,7 @@ if not exist "%~dp0magnifier\DedicatedMagnifier.ps1" goto :missing
 if not exist "%~dp0models\ppocrv6_det.onnx" goto :missing
 if not exist "%~dp0models\ppocrv6_rec.onnx" goto :missing
 if not exist "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" goto :missing
-start "" "%~dp0ScreenReaderAssist.exe"
-start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0magnifier\DedicatedMagnifier.ps1"
+start "" "%~dp0ScreenReaderAssist.exe" --magnifier
 exit /b 0
 :missing
 echo Required component missing. Please extract the entire ZIP before starting.
@@ -61,7 +60,7 @@ Windows 11 日本語拡大鏡＆画面読み上げ　試用版
 3. 2つのプログラムが立ち上がります。
    ・3画面用の拡大表示ウィンドウ（拡大鏡）
    ・高精度日本語OCR・読み上げ用の常駐アプリ（通知領域のアイコン）
-   読み上げ用アプリの設定画面は起動時に表示されません。
+   読み上げ用アプリの設定画面とPowerShellの黒い画面は表示されません。
 4. 拡大鏡の表示先や倍率は拡大鏡ウィンドウ側で変更できます。
 
 【日本語の読み上げ】
@@ -93,9 +92,8 @@ Windows 11 日本語拡大鏡＆画面読み上げ　試用版
   する場合があります。拡大鏡ウィンドウ内の該当機能をオフにできます。
 
 【終了方法】
-・拡大鏡ウィンドウは「×」で閉じてください。
-・Screen Reader Assistは通知領域のアイコンを右クリックし、「終了」。
-  設定ウィンドウを×で閉じただけでは常駐が継続します。
+・拡大鏡ウィンドウを「×」で閉じると、一緒に起動した読み上げとOCRも終了します。
+・別途起動したScreen Reader Assistは通知領域から個別に終了できます。
 ・画面表示がおかしくなった場合、同梱の「ResetScreen.cmd」で復旧を
   試せます。通常の表示には影響を与えない設計ですが、注意してください。
 

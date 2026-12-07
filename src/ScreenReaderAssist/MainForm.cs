@@ -753,6 +753,7 @@ public sealed partial class MainForm : Form
         BringToFront();
         Activate();
     }
+    internal void QuitWithMagnifier() => Quit();
     private void Quit() {DiagnosticLog.Info("終了","通知領域などから終了しました。");_quitting=true;Close();}
     protected override void Dispose(bool disposing)
     {

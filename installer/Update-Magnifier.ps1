@@ -122,7 +122,8 @@ function Make-Shortcuts {
     }
     $wsh = New-Object -ComObject WScript.Shell
     $launch = $wsh.CreateShortcut((Join-Path $desktop '日本語拡大鏡.lnk'))
-    $launch.TargetPath = Join-Path $destination '拡大鏡実行.bat'
+    $launch.TargetPath = Join-Path $destination 'ScreenReaderAssist.exe'
+    $launch.Arguments = '--magnifier'
     $launch.WorkingDirectory = $destination
     $launch.Description = '3画面拡大鏡と日本語OCRを起動（オフライン）'
     $launch.Save()
