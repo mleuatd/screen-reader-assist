@@ -173,6 +173,12 @@ namespace Win11Magnifier {
                 var page=GlobalOcrSelection.FindPageBubbles(bmp);
                 Check(page.Count==3 && page[0].X>400 && page[0].Y<200 && page[1].Y>200 && page[2].X<400,"page reading order");
                 g.Clear(Color.White);
+                for(int i=0;i<5;i++){g.FillRectangle(Brushes.Black,350,160+i*22,13,16);g.FillRectangle(Brushes.Black,375,160+i*22,13,16);}
+                for(int i=0;i<5;i++)g.FillRectangle(Brushes.Black,500,160+i*22,13,16);
+                Rectangle cluster=GlobalOcrSelection.FindMangaTextCluster(bmp,new Point(375,205));
+                Check(cluster.Contains(new Point(350,160))&&cluster.Contains(new Point(387,263))&&!cluster.Contains(new Point(500,205)),"borderless vertical text only");
+                g.Clear(Color.White);
+                Check(GlobalOcrSelection.FindMangaTextCluster(bmp,new Point(400,300)).IsEmpty,"blank no text");
                 Check(GlobalOcrSelection.FindMangaBubble(bmp,new Point(400,300)).IsEmpty,"reject white page background");
             }
             TestWindow();
