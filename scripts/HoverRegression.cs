@@ -166,6 +166,12 @@ namespace Win11Magnifier {
                     Rectangle actual=GlobalOcrSelection.FindMangaBubble(bmp,new Point(x+w/2,y+h/2));
                     Check(Math.Abs(actual.X-x)<=3 && Math.Abs(actual.Y-y)<=3 && Math.Abs(actual.Width-w)<=4 && Math.Abs(actual.Height-h)<=4,"random bubble geometry "+i);
                 }
+                g.Clear(Color.Gray);
+                g.FillEllipse(Brushes.White,530,90,130,120);
+                g.FillEllipse(Brushes.White,520,330,130,120);
+                g.FillEllipse(Brushes.White,90,100,130,120);
+                var page=GlobalOcrSelection.FindPageBubbles(bmp);
+                Check(page.Count==3 && page[0].X>400 && page[0].Y<200 && page[1].Y>200 && page[2].X<400,"page reading order");
                 g.Clear(Color.White);
                 Check(GlobalOcrSelection.FindMangaBubble(bmp,new Point(400,300)).IsEmpty,"reject white page background");
             }
