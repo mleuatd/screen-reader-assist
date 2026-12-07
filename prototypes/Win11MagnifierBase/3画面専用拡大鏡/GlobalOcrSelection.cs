@@ -245,8 +245,10 @@ namespace Win11Magnifier
                         if (msg == WM_LBUTTONDOWN) { mangaDown = owner.CanMangaRead(at) ? (Point?)at : null; }
                         else {
                             Point? down = mangaDown; mangaDown = null;
-                            if (down.HasValue && HoverGate.Near(down.Value, at) && owner.CanMangaRead(at) && !busy)
-                                { owner.BeginInvoke((MethodInvoker)delegate { StartManga(at); }); }
+                            bool touch=(m.dwExtraInfo.ToUInt64() & 0xFFFFFF80UL)==0xFF515780UL;
+                            int tolerance=touch?28:8;
+                            if (down.HasValue && Math.Abs(down.Value.X-at.X)<=tolerance && Math.Abs(down.Value.Y-at.Y)<=tolerance && owner.CanMangaRead(at) && !busy)
+                                { owner.BeginInvoke((MethodInvoker)delegate { Point source; if(owner.TryMangaSource(at,out source)) StartManga(source); }); }
                         }
                     }
                 }
@@ -841,7 +843,8 @@ namespace Win11Magnifier
                         {
                             Point local = new Point(mangaPoint.Value.X-clip.Left,mangaPoint.Value.Y-clip.Top);
                             Rectangle bubble = FindMangaBubble(bmp,local);
-                            if (bubble.IsEmpty) bubble = FindMangaTextCluster(bmp,local);
+                            Rectangle cluster = FindMangaTextCluster(bmp,local);
+                            if (bubble.IsEmpty || (!cluster.IsEmpty && (long)bubble.Width*bubble.Height > (long)cluster.Width*cluster.Height*4)) bubble = cluster;
                             if (bubble.IsEmpty) return "";
                             if (mangaRegion != null) mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
                             using (Bitmap cropped = bmp.Clone(bubble, PixelFormat.Format32bppArgb)) cropped.Save(memory,ImageFormat.Png);
