@@ -105,6 +105,9 @@ jobs:
       - name: ZIP app
         shell: pwsh
         run: Compress-Archive -Path publish\* -DestinationPath ScreenReaderAssist-win-x64.zip
+      - name: 差分ZIPの全収録ファイルを元ZIPと照合
+        shell: pwsh
+        run: python scripts/Build-IncrementalPackage.py ScreenReaderAssist-win-x64.zip incremental-test
       - uses: actions/upload-artifact@v4
         with:
           name: ScreenReaderAssist-win-x64
@@ -183,6 +186,8 @@ jobs:
           set -euo pipefail
           test -s preview/ScreenReaderAssist-win-x64.zip
           sha256sum preview/ScreenReaderAssist-win-x64.zip | sed 's@preview/@@' > CHECKSUMS.sha256
+          python3 scripts/Build-IncrementalPackage.py preview/ScreenReaderAssist-win-x64.zip .
+          sha256sum ScreenReaderAssist-core.zip model-reuse.json >> CHECKSUMS.sha256
           printf '%s' "$GITHUB_SHA" > latest-version.txt
           zip -j -q JapaneseMagnifier-Updater.zip "installer/最新版に更新.bat" installer/Update-Magnifier.ps1
           zip -j -q JapaneseMagnifier-CDrive-Installer.zip "installer/日本語拡大鏡_インストール.bat" installer/Install-Magnifier-CDrive.ps1 installer/Update-Magnifier.ps1
@@ -197,7 +202,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          assets=(preview/ScreenReaderAssist-win-x64.zip CHECKSUMS.sha256 latest-version.txt JapaneseMagnifier-CDrive-Installer.zip JapaneseMagnifier-Updater.zip)
+          assets=(preview/ScreenReaderAssist-win-x64.zip ScreenReaderAssist-core.zip model-reuse.json CHECKSUMS.sha256 latest-version.txt JapaneseMagnifier-CDrive-Installer.zip JapaneseMagnifier-Updater.zip)
           if gh release view tryout-latest >/dev/null 2>&1; then
             gh release upload tryout-latest "${assets[@]}" --clobber
             gh release edit tryout-latest --title "Windows 11 Japanese Magnifier - latest tested build" --notes "Manual update build from main: $GITHUB_SHA. Only the separate user-initiated updater downloads. Runtime magnifier, OCR and speech are offline. Extract the small updater ZIP once and run 最新版に更新.bat. The new installation creates a permanent 日本語拡大鏡を更新 desktop shortcut."
