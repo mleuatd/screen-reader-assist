@@ -8,6 +8,7 @@ internal static class Program
     {
         static int Japanese(string s)=>s.Count(c=>c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
         var columns=new List<System.Drawing.Rectangle>();
+        var rows=new List<System.Drawing.Rectangle>();
         int w=bmp.Width,h=bmp.Height;
         var counts=new int[w];
         // Ignore long uninterrupted borders and panel rules before column projection.
@@ -28,8 +29,28 @@ internal static class Program
             if(right-left>=5&&bottom-top>=1.2*(right-left))
                 columns.Add(System.Drawing.Rectangle.FromLTRB(left,top,right,bottom+1));
         }
+        // Compare occupied horizontal bands and vertical bands before invoking OCR.
+        // A wide row containing several characters is stronger evidence than a
+        // column formed by coincidentally aligned character strokes.
+        for(int y=2;y<h-2;){
+            bool RowInk(int yy){int n=0;for(int x=2;x<w-2;x++)if(ink[x,yy])n++;return n>=Math.Max(2,w/80);}
+            if(!RowInk(y)){y++;continue;}
+            int top=y;while(y<h-2&&RowInk(y))y++;
+            int left=w,right=0;
+            for(int yy=top;yy<y;yy++)for(int x=2;x<w-2;x++)if(ink[x,yy]){left=Math.Min(left,x);right=Math.Max(right,x);}
+            if(y-top>=5&&right-left>=2.5*(y-top))rows.Add(System.Drawing.Rectangle.FromLTRB(left,top,right+1,y));
+        }
+        int horizontalInk=rows.Sum(r=>r.Width*r.Height);
+        int verticalInk=columns.Where(c=>c.Height>=2*c.Width).Sum(c=>c.Width*c.Height);
+        int tallColumns=columns.Count(c=>c.Height>=2*c.Width);
+        bool wideSingleRow=rows.Count==1 && rows[0].Width>=rows[0].Height*4 && rows[0].Width>=w*.45;
+        bool clearlyHorizontal=wideSingleRow || (horizontalInk>0 && (tallColumns==0 || (rows.Count*2<=tallColumns && horizontalInk>verticalInk*1.65)));
+        if(clearlyHorizontal){
+            string horizontal=await ocr.RecognizeAsync(bmp,true);
+            if(Japanese(horizontal)>=2)return horizontal;
+        }
         string vertical="";
-        int verticalColumns=0, successfulColumns=0;
+        int verticalColumns=0, successfulColumns=0, expectedGlyphs=0;
         if(columns.Count>0){
             int typical=columns.Max(c=>c.Width);
             foreach(var col in columns.Where(c=>c.Width>=typical*.55).OrderByDescending(c=>c.X).Take(8)){
@@ -45,7 +66,7 @@ internal static class Program
                     }else glyphs.Add(System.Drawing.Rectangle.FromLTRB(col.Left,top,col.Right,y));
                 }
                 if(glyphs.Count<1||glyphs.Count>40)continue;
-                verticalColumns++;
+                verticalColumns++; expectedGlyphs+=glyphs.Count;
                 int cell=Math.Max(40,col.Width*3),pad=12;
                 using var strip=new System.Drawing.Bitmap(cell*glyphs.Count+pad*2,cell+pad*2);
                 using(var g=System.Drawing.Graphics.FromImage(strip)){
@@ -62,6 +83,11 @@ internal static class Program
                 if(Japanese(line)>0){vertical+=line.Trim();successfulColumns++;}
             }
         }
+        // Avoid a second whole-image inference when the geometry and coverage
+        // agree. This also prevents an unordered whole-image result overriding
+        // the explicitly ordered columns.
+        if(!clearlyHorizontal && tallColumns>0 && (rows.Count>=tallColumns || verticalInk>horizontalInk*1.25) && successfulColumns==verticalColumns
+            && verticalColumns>0 && Japanese(vertical)>=Math.Max(2,expectedGlyphs))return vertical;
         // Normal OCR remains useful for horizontal text and already-correct crops.
         string normal=await ocr.RecognizeAsync(bmp,true);
         // Whole-image OCR can return the same characters in left-to-right order.
@@ -79,6 +105,22 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if(args.Length==1 && args[0]=="--manga-ocr-server")
+        {
+            using var input=new StreamReader(Console.OpenStandardInput(),System.Text.Encoding.ASCII);
+            using var output=new StreamWriter(Console.OpenStandardOutput(),new System.Text.UTF8Encoding(false)){AutoFlush=true};
+            using var ocr=new OcrService();
+            string? request;
+            while((request=input.ReadLine())!=null){
+                try {
+                    using var stream=new MemoryStream(Convert.FromBase64String(request));
+                    using var bmp=new System.Drawing.Bitmap(stream);
+                    string result=RecognizeMangaAsync(ocr,bmp).GetAwaiter().GetResult();
+                    output.WriteLine("OK:"+Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(result)));
+                }catch(Exception){output.WriteLine("ERR");}
+            }
+            return;
+        }
         if(args.Length==1 && args[0]=="--manga-ocr")
         {
             try

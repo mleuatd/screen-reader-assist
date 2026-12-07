@@ -294,6 +294,49 @@ $tapMethod=$touchType.GetMethod('IsTouchTap',[Reflection.BindingFlags]'Static,No
 if(-not $tapMethod.Invoke($null,@([Drawing.Point]::new(-1200,500),[Drawing.Point]::new(-1170,520)))){throw 'Touch tap drift or negative monitor coordinate rejected'}
 if($tapMethod.Invoke($null,@([Drawing.Point]::new(100,100),[Drawing.Point]::new(150,100)))){throw 'Touch drag misclassified as tap'}
 Write-Host 'PASS: touch tap tolerance on negative-coordinate monitor and drag rejection.'
+# Reuse the same OCR process for alternating writing directions.
+$serverStart=[Diagnostics.ProcessStartInfo]::new($reader,'--manga-ocr-server')
+$serverStart.UseShellExecute=$false
+$serverStart.CreateNoWindow=$true
+$serverStart.RedirectStandardInput=$true
+$serverStart.RedirectStandardOutput=$true
+$serverStart.StandardOutputEncoding=[Text.Encoding]::UTF8
+$server=[Diagnostics.Process]::Start($serverStart)
+$serverFont=[Drawing.Font]::new('Yu Gothic',27,[Drawing.FontStyle]::Bold)
+try {
+  foreach($direction in @('vertical','horizontal','vertical')){
+    $image=[Drawing.Bitmap]::new(420,380,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics=[Drawing.Graphics]::FromImage($image)
+    $memory=[IO.MemoryStream]::new()
+    try{
+      $graphics.Clear([Drawing.Color]::White)
+      $phrase='周囲からの視線'
+      if($direction -eq 'vertical'){
+        $chars=$phrase.ToCharArray()
+        for($i=0;$i -lt $chars.Length;$i++){$graphics.DrawString([string]$chars[$i],$serverFont,[Drawing.Brushes]::Black,180,8+48*$i)}
+      }else{
+        $phrase='あら、プレゼントが届いています。'
+        $image.Dispose();$graphics.Dispose()
+        $image=[Drawing.Bitmap]::new(950,250,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics=[Drawing.Graphics]::FromImage($image);$graphics.Clear([Drawing.Color]::White)
+        $hf=[Drawing.Font]::new('Yu Gothic',36,[Drawing.FontStyle]::Bold)
+        try{$graphics.DrawString($phrase,$hf,[Drawing.Brushes]::Black,24,42)}finally{$hf.Dispose()}
+      }
+      $image.Save($memory,[Drawing.Imaging.ImageFormat]::Png)
+      $clock=[Diagnostics.Stopwatch]::StartNew()
+      $response=$server.StandardOutput.ReadLineAsync()
+      $server.StandardInput.WriteLine([Convert]::ToBase64String($memory.ToArray()))
+      $server.StandardInput.Flush()
+      if(-not $response.Wait(30000)){throw 'Persistent OCR timeout'}
+      if(-not $response.Result.StartsWith('OK:')){throw 'Persistent OCR protocol failure'}
+      $actual=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($response.Result.Substring(3)))
+      if(($actual -replace '\s','') -ne $phrase){throw "Persistent OCR mismatch in $direction (synthetic fixture): $actual"}
+      Write-Host ("PASS: persistent OCR $direction, elapsed milliseconds="+$clock.ElapsedMilliseconds)
+    }finally{$memory.Dispose();$graphics.Dispose();$image.Dispose()}
+  }
+  $server.StandardInput.Close()
+  if(-not $server.WaitForExit(5000)){throw 'Persistent OCR did not terminate on pipe close'}
+}finally{if(-not $server.HasExited){$server.Kill()};$server.Dispose();$serverFont.Dispose()}
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
