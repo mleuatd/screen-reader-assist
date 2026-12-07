@@ -1424,13 +1424,25 @@ namespace Win11Magnifier
             grid.SizeChanged+=delegate{resize();}; resize();
         }
 
+        private WinMagApi.MagRect mangaSourceFrame;
+        private bool mangaSourceValid;
+        internal bool TryMangaSource(Point at, out Point source)
+        {
+            source=at;
+            if(!CanMangaRead(at))return false;
+            if(WinMagApi.GetAncestor(WinMagApi.WindowFromPoint(at),2)!=Handle)return true;
+            Rectangle view=viewSpace.RectangleToScreen(viewSpace.ClientRectangle);
+            if(!mangaSourceValid||!view.Contains(at)||view.Width<1||view.Height<1)return false;
+            source=new Point(mangaSourceFrame.left+(int)((long)(at.X-view.Left)*(mangaSourceFrame.right-mangaSourceFrame.left)/view.Width),mangaSourceFrame.top+(int)((long)(at.Y-view.Top)*(mangaSourceFrame.bottom-mangaSourceFrame.top)/view.Height));
+            return true;
+        }
         internal bool CanMangaRead(Point at)
         {
             if (!MangaMode || closing || IsDisposed) return false;
             IntPtr hit = WinMagApi.WindowFromPoint(at);
             if (hit == IntPtr.Zero) return false;
             IntPtr root = WinMagApi.GetAncestor(hit, 2);
-            return root != Handle && (!drawerWindow.IsHandleCreated || root != drawerWindow.Handle)
+            return (root != Handle || (mangaSourceValid && viewSpace.RectangleToScreen(viewSpace.ClientRectangle).Contains(at))) && (!drawerWindow.IsHandleCreated || root != drawerWindow.Handle)
                 && (largeControlsWindow == null || !largeControlsWindow.IsHandleCreated || root != largeControlsWindow.Handle);
         }
 
@@ -2163,6 +2175,7 @@ namespace Win11Magnifier
                     }
                     return;
                 }
+                mangaSourceFrame=rect; mangaSourceValid=true;
                 consecutiveRefreshFailures = 0;
                 if (logNextFrame || logFailureEpisode)
                 {
