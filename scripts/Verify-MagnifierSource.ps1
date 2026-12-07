@@ -238,6 +238,20 @@ try {
   if($check.code -ne 0 -or ($check.text -replace '\s','') -ne 'あら、プレゼントが届いています。有用なものだといいですね。'){throw ("Bundled manga worker known text mismatch: exit="+$check.code+" chars="+$check.text.Length)}
   Write-Host 'PASS: bundled manga worker recognized the known Japanese image exactly.'
 }finally{$font.Dispose();$g.Dispose();$known.Dispose()}
+# Real Japanese vertical glyphs, not just rectangle geometry.
+$vertical=[Drawing.Bitmap]::new(135,380,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$vg=[Drawing.Graphics]::FromImage($vertical)
+$vf=[Drawing.Font]::new('Yu Gothic',27,[Drawing.FontStyle]::Bold)
+try {
+  $vg.Clear([Drawing.Color]::White)
+  $chars='周囲からの視線'.ToCharArray()
+  for($i=0;$i -lt $chars.Length;$i++){
+    $vg.DrawString([string]$chars[$i],$vf,[Drawing.Brushes]::Black,45,8+48*$i)
+  }
+  $answer=Invoke-MangaWorker $vertical
+  if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne '周囲からの視線'){throw "Vertical Japanese OCR mismatch: exit=$($answer.code) chars=$($answer.text.Length)"}
+  Write-Host 'PASS: vertical Japanese sentence recognized exactly.'
+}finally{$vf.Dispose();$vg.Dispose();$vertical.Dispose()}
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')

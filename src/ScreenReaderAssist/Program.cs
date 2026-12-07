@@ -1,6 +1,64 @@
 namespace ScreenReaderAssist;
 internal static class Program
 {
+    // Vertical manga text often confuses a horizontal-line recognizer.
+    // Keep glyphs upright, reflow each detected vertical column left-to-right,
+    // then recognize that horizontal strip using the same offline Japanese model.
+    internal static async Task<string> RecognizeMangaAsync(OcrService ocr,System.Drawing.Bitmap bmp)
+    {
+        static int Japanese(string s)=>s.Count(c=>c is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff');
+        var columns=new List<System.Drawing.Rectangle>();
+        int w=bmp.Width,h=bmp.Height;
+        var counts=new int[w];
+        for(int x=0;x<w;x++)for(int y=2;y<h-2;y++){
+            var c=bmp.GetPixel(x,y);if(c.R+c.G+c.B<330)counts[x]++;
+        }
+        for(int x=2;x<w-2;){
+            if(counts[x]<Math.Max(2,h/80)){x++;continue;}
+            int left=x;while(x<w-2&&counts[x]>=Math.Max(2,h/80))x++;
+            int right=x,top=h,bottom=0;
+            for(int xx=left;xx<right;xx++)for(int y=2;y<h-2;y++){
+                var c=bmp.GetPixel(xx,y);if(c.R+c.G+c.B<330){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
+            }
+            if(right-left>=7&&bottom-top>=2*(right-left)&&bottom-top<h-3)
+                columns.Add(System.Drawing.Rectangle.FromLTRB(left,top,right,bottom+1));
+        }
+        string vertical="";
+        if(columns.Count>0){
+            int typical=columns.Max(c=>c.Width);
+            foreach(var col in columns.Where(c=>c.Width>=typical*.65).OrderByDescending(c=>c.X).Take(8)){
+                // Split using horizontal blank rows, then center each upright crop.
+                var glyphs=new List<System.Drawing.Rectangle>();
+                int y=col.Top;
+                bool Ink(int yy){for(int x=col.Left;x<col.Right;x++){var c=bmp.GetPixel(x,yy);if(c.R+c.G+c.B<330)return true;}return false;}
+                while(y<col.Bottom){
+                    if(!Ink(y)){y++;continue;}
+                    int top=y;while(y<col.Bottom&&Ink(y))y++;
+                    if(glyphs.Count>0&&top-glyphs[^1].Bottom<=Math.Max(1,col.Width/7)&&y-glyphs[^1].Top<=col.Width*1.35){
+                        var last=glyphs[^1];glyphs[^1]=System.Drawing.Rectangle.FromLTRB(col.Left,last.Top,col.Right,y);
+                    }else glyphs.Add(System.Drawing.Rectangle.FromLTRB(col.Left,top,col.Right,y));
+                }
+                if(glyphs.Count<2||glyphs.Count>40)continue;
+                int cell=Math.Max(40,col.Width*3),pad=12;
+                using var strip=new System.Drawing.Bitmap(cell*glyphs.Count+pad*2,cell+pad*2);
+                using(var g=System.Drawing.Graphics.FromImage(strip)){
+                    g.Clear(System.Drawing.Color.White);
+                    for(int i=0;i<glyphs.Count;i++){
+                        var a=glyphs[i];double scale=Math.Min((cell-4.0)/a.Width,(cell-4.0)/a.Height);
+                        int dw=(int)(a.Width*scale),dh=(int)(a.Height*scale);
+                        g.DrawImage(bmp,new System.Drawing.Rectangle(pad+i*cell+(cell-dw)/2,pad+(cell-dh)/2,dw,dh),a,System.Drawing.GraphicsUnit.Pixel);
+                    }
+                }
+                var line=await ocr.RecognizeAsync(strip,true);
+                if(Japanese(line)>0)vertical+=line.Trim();
+            }
+        }
+        // Normal OCR remains useful for horizontal text and already-correct crops.
+        string normal=await ocr.RecognizeAsync(bmp,true);
+        string best=Japanese(vertical)>Japanese(normal)?vertical:normal;
+        return Japanese(best)>0?best:"";
+    }
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -14,7 +72,7 @@ internal static class Program
                 using var stream=new MemoryStream(data);
                 using var bmp=new System.Drawing.Bitmap(stream);
                 using var ocr=new OcrService();
-                output.Write(ocr.RecognizeAsync(bmp,true).GetAwaiter().GetResult());
+                output.Write(RecognizeMangaAsync(ocr,bmp).GetAwaiter().GetResult());
                 output.Flush();
             }
             catch(Exception) { Environment.ExitCode=1; }
