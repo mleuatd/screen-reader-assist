@@ -59,7 +59,6 @@ namespace Win11Magnifier
         private bool busy;
         private volatile int mangaGeneration;
         private Point? mangaDown;
-        private bool mangaPageDown;
         internal void CancelManga() { mangaGeneration++; mangaDown = null; SuspendHover(); }
         private bool outlineVisible;
         private Point from;
@@ -243,11 +242,11 @@ namespace Win11Magnifier
                     {
                         LowLevelMouseInfo m = (LowLevelMouseInfo)Marshal.PtrToStructure(info, typeof(LowLevelMouseInfo));
                         Point at = new Point(m.pt.x,m.pt.y);
-                        if (msg == WM_LBUTTONDOWN) { mangaDown = owner.CanMangaRead(at) ? (Point?)at : null; mangaPageDown = Pressed(0x10); }
+                        if (msg == WM_LBUTTONDOWN) { mangaDown = owner.CanMangaRead(at) ? (Point?)at : null; }
                         else {
                             Point? down = mangaDown; mangaDown = null;
                             if (down.HasValue && HoverGate.Near(down.Value, at) && owner.CanMangaRead(at) && !busy)
-                                { bool page = mangaPageDown; owner.BeginInvoke((MethodInvoker)delegate { if(page) StartMangaPage(at); else StartManga(at); }); }
+                                { owner.BeginInvoke((MethodInvoker)delegate { StartManga(at); }); }
                         }
                     }
                 }
@@ -744,6 +743,75 @@ namespace Win11Magnifier
             return Rectangle.FromLTRB(l,t,rgt+1,b+1);
         }
 
+
+        // When there is no closed balloon, infer a single compact text group from
+        // nearby ink components. Never OCR the entire screen as a fallback.
+        internal static Rectangle FindMangaTextCluster(Bitmap bmp, Point at)
+        {
+            int w=bmp.Width,h=bmp.Height;
+            var ink=new bool[w*h]; var q=new int[w*h];
+            var glyphs=new List<Rectangle>();
+            BitmapData bits=bmp.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+            try {
+                byte[] row=new byte[w*4];
+                for(int y=0;y<h;y++){
+                    Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
+                    for(int x=0;x<w;x++)ink[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])<330;
+                }
+            }finally{bmp.UnlockBits(bits);}
+            for(int i=0;i<ink.Length;i++){
+                if(!ink[i])continue;
+                int head=0,tail=1;q[0]=i;ink[i]=false;
+                int l=i%w,r=l,t=i/w,b=t;
+                while(head<tail){
+                    int p=q[head++],x=p%w,y=p/w;
+                    l=Math.Min(l,x);r=Math.Max(r,x);t=Math.Min(t,y);b=Math.Max(b,y);
+                    for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
+                        int nx=x+dx,ny=y+dy;
+                        if(nx<0||ny<0||nx>=w||ny>=h)continue;
+                        int j=ny*w+nx;if(ink[j]){ink[j]=false;q[tail++]=j;}
+                    }
+                }
+                int gw=r-l+1,gh=b-t+1;
+                if(tail>=4 && gw>=2 && gh>=3 && gw<=100 && gh<=100 && Math.Max(gw,gh)<=6*Math.Min(gw,gh))
+                    glyphs.Add(Rectangle.FromLTRB(l,t,r+1,b+1));
+            }
+            if(glyphs.Count==0)return Rectangle.Empty;
+            int nearest=-1,best=int.MaxValue;
+            for(int i=0;i<glyphs.Count;i++){
+                Rectangle a=glyphs[i];int dx=Math.Max(0,Math.Max(a.Left-at.X,at.X-a.Right)),dy=Math.Max(0,Math.Max(a.Top-at.Y,at.Y-a.Bottom));
+                int d=dx*dx+dy*dy;if(d<best){best=d;nearest=i;}
+            }
+            if(best>45*45)return Rectangle.Empty;
+            Rectangle seed=glyphs[nearest];var sizes=new List<int>();
+            foreach(Rectangle a in glyphs)
+                if(Math.Abs(a.Left-seed.Left)<65&&Math.Abs(a.Top-seed.Top)<65)
+                    sizes.Add(Math.Max(a.Width,a.Height));
+            sizes.Sort();int scale=Math.Max(Math.Max(seed.Width,seed.Height),sizes[sizes.Count*2/3]);
+            scale=Math.Max(8,Math.Min(75,scale));
+            var selected=new List<Rectangle>();selected.Add(seed);
+            var used=new bool[glyphs.Count];used[nearest]=true;
+            Rectangle result=seed;
+            for(int i=0;i<selected.Count&&selected.Count<250;i++){
+                Rectangle a=selected[i];
+                for(int j=0;j<glyphs.Count;j++){
+                    if(used[j])continue;
+                    Rectangle c=glyphs[j];int size=Math.Max(c.Width,c.Height);
+                    if(size>scale*2||size<scale/5)continue;
+                    int dx=Math.Max(0,Math.Max(a.Left-c.Right,c.Left-a.Right)),dy=Math.Max(0,Math.Max(a.Top-c.Bottom,c.Top-a.Bottom));
+                    // Connect adjacent glyphs and closely spaced parallel columns,
+                    // not the next distant speech group.
+                    if(dx>scale||dy>scale||dx+dy>scale)continue;
+                    Rectangle merged=Rectangle.Union(result,c);
+                    if(merged.Width>Math.Min(w*2/3,scale*16)||merged.Height>Math.Min(h*2/3,scale*24))continue;
+                    used[j]=true;selected.Add(c);result=merged;
+                }
+            }
+            if(selected.Count<2)return Rectangle.Empty;
+            result.Inflate(Math.Max(3,scale/3),Math.Max(3,scale/3));
+            return Rectangle.Intersect(result,new Rectangle(0,0,w,h));
+        }
+
         private string RunLocalOcr(Rectangle clip, out bool unavailable, Point? hoverPoint = null, Point? mangaPoint = null, Action<Rectangle> mangaRegion = null, byte[] suppliedImage = null)
         {
             unavailable = false;
@@ -773,6 +841,7 @@ namespace Win11Magnifier
                         {
                             Point local = new Point(mangaPoint.Value.X-clip.Left,mangaPoint.Value.Y-clip.Top);
                             Rectangle bubble = FindMangaBubble(bmp,local);
+                            if (bubble.IsEmpty) bubble = FindMangaTextCluster(bmp,local);
                             if (bubble.IsEmpty) return "";
                             if (mangaRegion != null) mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
                             using (Bitmap cropped = bmp.Clone(bubble, PixelFormat.Format32bppArgb)) cropped.Save(memory,ImageFormat.Png);

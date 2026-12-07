@@ -1089,7 +1089,7 @@ namespace Win11Magnifier
             mangaToggle = new CheckBox();
             mangaToggle.Appearance = Appearance.Button;
             mangaToggle.Text = "漫画モード OFF";
-            mangaToggle.AccessibleName = "漫画モード。クリックで吹き出し、Shiftとクリックで画面全体を読む";
+            mangaToggle.AccessibleName = "漫画モード。クリックした吹き出しまたは文字のまとまりを一つ読む";
             mangaToggle.AutoSize = true;
             mangaToggle.FlatStyle = FlatStyle.Flat;
             mangaToggle.ForeColor = Color.White;
