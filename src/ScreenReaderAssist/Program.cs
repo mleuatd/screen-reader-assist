@@ -4,6 +4,14 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if(args.Length==1 && args[0]=="--magnifier")
+        {
+            MagnifierSession.Run();
+            return;
+        }
+        bool companion=args.Length>0 && args[0]=="--magnifier-owner";
+        using var owner=companion ? MagnifierSession.OpenOwner(args) : null;
+        if(companion && owner is null) return;
         DiagnosticLog.Info("起動","プロセス開始。実行フォルダーからログ記録を開始します。");
         // Repair before the single-instance mutex and before constructing MainForm:
         // even a terminated/obsolete process can leave the fullscreen transform behind.
@@ -36,12 +44,25 @@ internal static class Program
             if(!first)
             {
                 DiagnosticLog.Warn("二重起動","別プロセスが既に起動しています。追加のEXEは終了します。");
-                MessageBox.Show("アプリはすでに起動しています。時計の近くの通知領域にあるアイコンから設定を開けます。",
+                if(!companion) MessageBox.Show("アプリはすでに起動しています。時計の近くの通知領域にあるアイコンから設定を開けます。",
                     "Screen Reader Assist");
                 return;
             }
             DiagnosticLog.Info("起動","単一起動確認成功。設定と音声エンジンを初期化します。");
-            Application.Run(new MainForm());
+            var form=new MainForm();
+            using var ownerTimer=new System.Windows.Forms.Timer { Interval=250 };
+            if(owner is not null)
+            {
+                ownerTimer.Tick+=(_,_)=>{
+                    if(MagnifierSession.OwnerExited(owner))
+                    {
+                        ownerTimer.Stop();
+                        form.QuitWithMagnifier();
+                    }
+                };
+                ownerTimer.Start();
+            }
+            Application.Run(form);
             DiagnosticLog.Info("終了","メッセージループを終了しました。");
         }
         catch(Exception ex)
