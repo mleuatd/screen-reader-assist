@@ -253,7 +253,7 @@ foreach($url in $samples){
         $regions=$detect.Invoke($null,@($bmp))
         Write-Host ("Manga sample: "+$url+" candidates="+$regions.Count)
         $read=0
-        foreach($region in ($regions | Select-Object -First 4)){
+        foreach($region in ($regions | Select-Object -First 20)){
           $crop=$bmp.Clone($region,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
           $memory=[IO.MemoryStream]::new()
           try {
@@ -265,7 +265,7 @@ foreach($url in $samples){
             if($workerExit -eq 0 -and -not [string]::IsNullOrWhiteSpace(($result -join ''))){$read++}
           } finally {$crop.Dispose();$memory.Dispose()}
         }
-        Write-Host ("OCR non-empty regions (up to 4): "+$read+"; this does not certify transcription accuracy.")
+        Write-Host ("OCR non-empty regions (up to 20): "+$read+"; this does not certify transcription accuracy.")
       } finally {$bmp.Dispose()}
     } finally {$original.Dispose()}
   } catch { Write-Warning ("Manga sample unavailable or evaluation failed: "+$_.Exception.Message) }
