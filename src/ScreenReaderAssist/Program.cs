@@ -4,6 +4,21 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if(args.Length==1 && args[0]=="--manga-ocr")
+        {
+            try
+            {
+                Console.InputEncoding=System.Text.Encoding.UTF8;
+                Console.OutputEncoding=new System.Text.UTF8Encoding(false);
+                var data=Convert.FromBase64String(Console.In.ReadToEnd());
+                using var stream=new MemoryStream(data);
+                using var bmp=new System.Drawing.Bitmap(stream);
+                using var ocr=new OcrService();
+                Console.Write(ocr.RecognizeAsync(bmp,true).GetAwaiter().GetResult());
+            }
+            catch(Exception) { Environment.ExitCode=1; }
+            return;
+        }
         if(args.Length==1 && args[0]=="--magnifier")
         {
             MagnifierSession.Run();
