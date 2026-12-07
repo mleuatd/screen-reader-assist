@@ -42,7 +42,9 @@ namespace Win11Magnifier
         private readonly SelectionOutline outline;
         private MouseHookProc callback; // pinned for lifetime of native hook
         private IntPtr hook = IntPtr.Zero;
-        private bool disposed;
+        private volatile bool disposed;
+        private readonly object workerLock = new object();
+        private readonly HashSet<Process> workers = new HashSet<Process>();
         private bool enabled = true;
         private bool allowAltLeft;
         private bool hoverEnabled;
@@ -591,7 +593,7 @@ namespace Win11Magnifier
             finally { ReleaseDC(IntPtr.Zero, desktop); }
         }
 
-        private static string RunLocalOcr(Rectangle clip, out bool unavailable, Point? hoverPoint = null)
+        private string RunLocalOcr(Rectangle clip, out bool unavailable, Point? hoverPoint = null)
         {
             unavailable = false;
             Stopwatch timing=Stopwatch.StartNew();
@@ -646,8 +648,16 @@ namespace Win11Magnifier
                 start.StandardOutputEncoding = Encoding.UTF8;
                 start.StandardErrorEncoding = Encoding.UTF8;
                 long workerStart=timing.ElapsedMilliseconds;
-                using (Process p = Process.Start(start))
+                Process worker;
+                lock (workerLock)
                 {
+                    if (disposed) return "";
+                    worker = Process.Start(start);
+                    workers.Add(worker);
+                }
+                try
+                {
+                    Process p = worker;
                     // Drain both streams concurrently; worker input is ASCII Base64.
                     // The image and transcription stay in process memory and anonymous pipes.
                     Task<string> output = p.StandardOutput.ReadToEndAsync();
@@ -671,6 +681,10 @@ namespace Win11Magnifier
                         throw new InvalidOperationException(message.Length == 0 ? "OCRの実行に失敗しました。" : message);
                     }
                     return output.Result.Trim();
+                }
+                finally
+                {
+                    lock (workerLock) { workers.Remove(worker); worker.Dispose(); }
                 }
             }
             finally { RecordOcrPerformance(screenshotMs,pngMs,workerMs,timing.ElapsedMilliseconds); }
@@ -704,7 +718,14 @@ namespace Win11Magnifier
         public void Dispose()
         {
             if (disposed) return;
-            disposed = true;
+            lock (workerLock)
+            {
+                disposed = true;
+                foreach (Process worker in workers)
+                {
+                    try { if (!worker.HasExited) { worker.Kill(); worker.WaitForExit(1000); } } catch { }
+                }
+            }
             if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
             if (captureDelay != null) { captureDelay.Stop(); captureDelay.Dispose(); captureDelay = null; }
             refreshTimer.Stop();
