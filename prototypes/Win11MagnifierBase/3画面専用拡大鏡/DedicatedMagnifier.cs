@@ -812,7 +812,7 @@ namespace Win11Magnifier
                 else SharedVoiceRate.Publish(voiceRate);
             }
 
-            Text = "3画面専用拡大鏡 v0.5.2 — F10：操作メニュー／1回ドラッグ：拡大／2回目ドラッグ：読み上げ速度";
+            Text = "3画面専用拡大鏡 v0.5.3 — F10：操作メニュー／1回ドラッグ：拡大／2回目ドラッグ：読み上げ速度";
             Font = new Font("Yu Gothic UI", 12f);
             BackColor = Color.FromArgb(17, 23, 35);
             ForeColor = Color.White;
