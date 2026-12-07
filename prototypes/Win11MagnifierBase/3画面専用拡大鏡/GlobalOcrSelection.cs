@@ -57,7 +57,7 @@ namespace Win11Magnifier
         private int selectionButtonKey;
         private int selectionButtonUpMessage;
         private bool busy;
-        private int mangaGeneration;
+        private volatile int mangaGeneration;
         private Point? mangaDown;
         private bool mangaPageDown;
         internal void CancelManga() { mangaGeneration++; mangaDown = null; SuspendHover(); }
@@ -654,7 +654,7 @@ namespace Win11Magnifier
             try {
                 byte[] row=new byte[w*4];
                 for(int y=0;y<h;y++){Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
-                    for(int x=0;x<w;x++)light[y*w+x]=row[x*4]>210&&row[x*4+1]>210&&row[x*4+2]>210;}
+                    for(int x=0;x<w;x++)light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;}
             }finally{bmp.UnlockBits(bits);}
             for(int seed=0;seed<light.Length;seed++){
                 if(!light[seed])continue;
@@ -670,7 +670,7 @@ namespace Win11Magnifier
                     if(y<h-1&&light[p+w]){light[p+w]=false;q[tail++]=p+w;}
                 }
                 int bw=r-l+1,bh=b-t+1;
-                if(!edge&&bw>=45&&bh>=40&&bw<=w/3&&bh<=h/2&&tail>=bw*bh/3&&tail<=bw*bh*0.98)
+                if(!edge&&bw>=Math.Max(15,w/75)&&bh>=Math.Max(15,h/75)&&bw<=w/2&&bh<=h*2/3&&tail>=bw*bh/3&&tail<=bw*bh*0.995)
                     result.Add(new Rectangle(l,t,bw,bh));
             }
             // Japanese page order: right half first, then approximate rows, right to left.
@@ -723,7 +723,7 @@ namespace Win11Magnifier
                 byte[] row=new byte[w*4];
                 for(int y=0;y<h;y++){
                     Marshal.Copy(IntPtr.Add(bits.Scan0,y*bits.Stride),row,0,row.Length);
-                    for(int x=0;x<w;x++) light[y*w+x]=row[x*4]>210 && row[x*4+1]>210 && row[x*4+2]>210;
+                    for(int x=0;x<w;x++) light[y*w+x]=(row[x*4]+row[x*4+1]+row[x*4+2])>570;
                 }
             } finally { bmp.UnlockBits(bits); }
             int seed=-1;
@@ -798,6 +798,13 @@ namespace Win11Magnifier
                 start.Arguments = "-NoLogo -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File " + Quote(script);
                 if (hoverPoint.HasValue) start.Arguments += " -HoverX " + hoverPoint.Value.X.ToString(CultureInfo.InvariantCulture) + " -HoverY " + hoverPoint.Value.Y.ToString(CultureInfo.InvariantCulture);
                 start.WorkingDirectory = Path.GetDirectoryName(script);
+                if (mangaPoint.HasValue || suppliedImage != null)
+                {
+                    string reader=Path.Combine(Path.GetDirectoryName(start.WorkingDirectory),"ScreenReaderAssist.exe");
+                    if(File.Exists(reader)){
+                        start.FileName=reader; start.Arguments="--manga-ocr"; start.WorkingDirectory=Path.GetDirectoryName(reader);
+                    }
+                }
                 start.UseShellExecute = false;
                 start.CreateNoWindow = true;
                 start.WindowStyle = ProcessWindowStyle.Hidden;
