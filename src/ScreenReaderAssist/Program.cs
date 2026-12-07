@@ -10,17 +10,22 @@ internal static class Program
         var columns=new List<System.Drawing.Rectangle>();
         int w=bmp.Width,h=bmp.Height;
         var counts=new int[w];
+        // Ignore long uninterrupted borders and panel rules before column projection.
+        var ink=new bool[w,h];
+        for(int x=0;x<w;x++)for(int y=0;y<h;y++){var c=bmp.GetPixel(x,y);ink[x,y]=c.R+c.G+c.B<330;}
+        for(int y=0;y<h;y++)for(int x=0;x<w;){if(!ink[x,y]){x++;continue;}int a=x;while(x<w&&ink[x,y])x++;if(x-a>=Math.Max(35,w/2))for(int i=a;i<x;i++)ink[i,y]=false;}
+        for(int x=0;x<w;x++)for(int y=0;y<h;){if(!ink[x,y]){y++;continue;}int a=y;while(y<h&&ink[x,y])y++;if(y-a>=Math.Max(35,h/2))for(int i=a;i<y;i++)ink[x,i]=false;}
         for(int x=0;x<w;x++)for(int y=2;y<h-2;y++){
-            var c=bmp.GetPixel(x,y);if(c.R+c.G+c.B<330)counts[x]++;
+            if(ink[x,y])counts[x]++;
         }
         for(int x=2;x<w-2;){
             if(counts[x]<Math.Max(2,h/80)){x++;continue;}
             int left=x;while(x<w-2&&counts[x]>=Math.Max(2,h/80))x++;
             int right=x,top=h,bottom=0;
             for(int xx=left;xx<right;xx++)for(int y=2;y<h-2;y++){
-                var c=bmp.GetPixel(xx,y);if(c.R+c.G+c.B<330){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
+                if(ink[xx,y]){top=Math.Min(top,y);bottom=Math.Max(bottom,y);}
             }
-            if(right-left>=7&&bottom-top>=2*(right-left)&&bottom-top<h-3)
+            if(right-left>=7&&bottom-top>=2*(right-left))
                 columns.Add(System.Drawing.Rectangle.FromLTRB(left,top,right,bottom+1));
         }
         string vertical="";
@@ -30,7 +35,7 @@ internal static class Program
                 // Split using horizontal blank rows, then center each upright crop.
                 var glyphs=new List<System.Drawing.Rectangle>();
                 int y=col.Top;
-                bool Ink(int yy){for(int x=col.Left;x<col.Right;x++){var c=bmp.GetPixel(x,yy);if(c.R+c.G+c.B<330)return true;}return false;}
+                bool Ink(int yy){for(int x=col.Left;x<col.Right;x++){if(ink[x,yy])return true;}return false;}
                 while(y<col.Bottom){
                     if(!Ink(y)){y++;continue;}
                     int top=y;while(y<col.Bottom&&Ink(y))y++;
@@ -46,7 +51,9 @@ internal static class Program
                     for(int i=0;i<glyphs.Count;i++){
                         var a=glyphs[i];double scale=Math.Min((cell-4.0)/a.Width,(cell-4.0)/a.Height);
                         int dw=(int)(a.Width*scale),dh=(int)(a.Height*scale);
-                        g.DrawImage(bmp,new System.Drawing.Rectangle(pad+i*cell+(cell-dw)/2,pad+(cell-dh)/2,dw,dh),a,System.Drawing.GraphicsUnit.Pixel);
+                        using var clean=bmp.Clone(a,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        for(int xx=0;xx<a.Width;xx++)for(int yy=0;yy<a.Height;yy++){var pixel=clean.GetPixel(xx,yy);if(!ink[a.X+xx,a.Y+yy] && pixel.R+pixel.G+pixel.B<330)clean.SetPixel(xx,yy,System.Drawing.Color.White);}
+                        g.DrawImage(clean,new System.Drawing.Rectangle(pad+i*cell+(cell-dw)/2,pad+(cell-dh)/2,dw,dh));
                     }
                 }
                 var line=await ocr.RecognizeAsync(strip,true);
@@ -56,6 +63,12 @@ internal static class Program
         // Normal OCR remains useful for horizontal text and already-correct crops.
         string normal=await ocr.RecognizeAsync(bmp,true);
         string best=Japanese(vertical)>Japanese(normal)?vertical:normal;
+        if(Japanese(best)<2 && w<=1000 && h<=1000){
+            using var enlarged=new System.Drawing.Bitmap(w*2+32,h*2+32);
+            using(var g=System.Drawing.Graphics.FromImage(enlarged)){g.Clear(System.Drawing.Color.White);g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.DrawImage(bmp,16,16,w*2,h*2);}
+            string retry=await ocr.RecognizeAsync(enlarged,true);
+            if(Japanese(retry)>Japanese(best))best=retry;
+        }
         return Japanese(best)>0?best:"";
     }
 

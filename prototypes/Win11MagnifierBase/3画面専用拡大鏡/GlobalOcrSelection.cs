@@ -59,6 +59,17 @@ namespace Win11Magnifier
         private bool busy;
         private volatile int mangaGeneration;
         private Point? mangaDown;
+        private Point lastMangaTap;
+        private int lastMangaTapTicks;
+        private bool hasMangaTap;
+        internal void QueueMangaTap(Point at)
+        {
+            if(disposed || !owner.MangaMode || !owner.CanMangaRead(at)) return;
+            int now=Environment.TickCount;
+            if(hasMangaTap && unchecked((uint)(now-lastMangaTapTicks))<350 && Math.Abs(at.X-lastMangaTap.X)<=28 && Math.Abs(at.Y-lastMangaTap.Y)<=28) return;
+            hasMangaTap=true; lastMangaTap=at; lastMangaTapTicks=now;
+            owner.BeginInvoke((MethodInvoker)delegate { Point source; if(owner.TryMangaSource(at,out source)) StartManga(source); });
+        }
         internal void CancelManga() { mangaGeneration++; mangaDown = null; SuspendHover(); }
         private bool outlineVisible;
         private Point from;
@@ -248,7 +259,7 @@ namespace Win11Magnifier
                             bool touch=(m.dwExtraInfo.ToUInt64() & 0xFFFFFF80UL)==0xFF515780UL;
                             int tolerance=touch?28:8;
                             if (down.HasValue && Math.Abs(down.Value.X-at.X)<=tolerance && Math.Abs(down.Value.Y-at.Y)<=tolerance && owner.CanMangaRead(at) && !busy)
-                                { owner.BeginInvoke((MethodInvoker)delegate { Point source; if(owner.TryMangaSource(at,out source)) StartManga(source); }); }
+                                { QueueMangaTap(at); }
                         }
                     }
                 }

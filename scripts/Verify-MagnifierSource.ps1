@@ -252,6 +252,21 @@ try {
   if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne '周囲からの視線'){throw "Vertical Japanese OCR mismatch: exit=$($answer.code) chars=$($answer.text.Length)"}
   Write-Host 'PASS: vertical Japanese sentence recognized exactly.'
 }finally{$vf.Dispose();$vg.Dispose();$vertical.Dispose()}
+# Two columns in the Japanese right-to-left order, with a panel border.
+$multi=[Drawing.Bitmap]::new(260,380,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$mg=[Drawing.Graphics]::FromImage($multi)
+$mf=[Drawing.Font]::new('Yu Gothic',27,[Drawing.FontStyle]::Bold)
+try {
+  $mg.Clear([Drawing.Color]::White)
+  $mg.DrawRectangle([Drawing.Pens]::Black,5,5,249,369)
+  $right='周囲からの'.ToCharArray()
+  $left='視線'.ToCharArray()
+  for($i=0;$i -lt $right.Length;$i++){ $mg.DrawString([string]$right[$i],$mf,[Drawing.Brushes]::Black,165,15+48*$i) }
+  for($i=0;$i -lt $left.Length;$i++){ $mg.DrawString([string]$left[$i],$mf,[Drawing.Brushes]::Black,75,15+48*$i) }
+  $answer=Invoke-MangaWorker $multi
+  if($answer.code -ne 0 -or ($answer.text -replace '\s','') -ne '周囲からの視線'){throw "Two-column manga OCR mismatch: exit=$($answer.code) chars=$($answer.text.Length)"}
+  Write-Host 'PASS: two vertical columns in right-to-left order.'
+}finally{$mf.Dispose();$mg.Dispose();$multi.Dispose()}
 $successfulDownloads=0
 foreach($url in $samples){
   $tmp=Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()+'.jpg')
