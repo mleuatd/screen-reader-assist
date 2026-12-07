@@ -45,6 +45,8 @@ namespace Win11Magnifier
         private volatile bool disposed;
         private readonly object workerLock = new object();
         private readonly HashSet<Process> workers = new HashSet<Process>();
+        private readonly object mangaWorkerGate=new object();
+        private Process mangaWorker;
         private bool enabled = true;
         private bool allowAltLeft;
         private bool hoverEnabled;
@@ -886,7 +888,7 @@ namespace Win11Magnifier
                 {
                     string reader=Path.Combine(Path.GetDirectoryName(start.WorkingDirectory),"ScreenReaderAssist.exe");
                     if(File.Exists(reader)){
-                        start.FileName=reader; start.Arguments="--manga-ocr"; start.WorkingDirectory=Path.GetDirectoryName(reader);
+                        start.FileName=reader; start.Arguments="--manga-ocr-server"; start.WorkingDirectory=Path.GetDirectoryName(reader);
                     }
                 }
                 start.UseShellExecute = false;
@@ -898,6 +900,10 @@ namespace Win11Magnifier
                 start.StandardOutputEncoding = Encoding.UTF8;
                 start.StandardErrorEncoding = Encoding.UTF8;
                 long workerStart=timing.ElapsedMilliseconds;
+                if(start.Arguments=="--manga-ocr-server"){
+                    try { return RunMangaWorker(start,encoded); }
+                    finally { workerMs=timing.ElapsedMilliseconds-workerStart; }
+                }
                 Process worker;
                 lock (workerLock)
                 {
@@ -940,6 +946,41 @@ namespace Win11Magnifier
             finally { RecordOcrPerformance(screenshotMs,pngMs,workerMs,timing.ElapsedMilliseconds); }
         }
 
+        // One local process owns the model and handles one image at a time.
+        // Anonymous pipes carry only in-memory images and text; a failed worker
+        // is discarded so the next tap can recover.
+        private string RunMangaWorker(ProcessStartInfo start,byte[] image)
+        {
+            lock(mangaWorkerGate){
+                Process p=null;
+                try {
+                    lock(workerLock){
+                        if(disposed)return "";
+                        if(mangaWorker!=null && mangaWorker.HasExited){workers.Remove(mangaWorker);mangaWorker.Dispose();mangaWorker=null;}
+                        if(mangaWorker==null){
+                            mangaWorker=Process.Start(start);
+                            workers.Add(mangaWorker);
+                            mangaWorker.ErrorDataReceived += delegate {};
+                            mangaWorker.BeginErrorReadLine();
+                        }
+                        p=mangaWorker;
+                    }
+                    var response=p.StandardOutput.ReadLineAsync();
+                    var send=Task.Factory.StartNew(delegate {p.StandardInput.WriteLine(Convert.ToBase64String(image));p.StandardInput.Flush();});
+                    if(!Task.WaitAll(new Task[]{send,response},18000))throw new TimeoutException("漫画OCRが18秒以内に完了しませんでした。");
+                    string line=response.Result;
+                    if(line==null||!line.StartsWith("OK:",StringComparison.Ordinal))throw new InvalidOperationException("漫画OCRを実行できませんでした。");
+                    return Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(3))).Trim();
+                }catch{
+                    lock(workerLock){
+                        if(p!=null){try{if(!p.HasExited)p.Kill();}catch{}workers.Remove(p);p.Dispose();}
+                        mangaWorker=null;
+                    }
+                    throw;
+                }
+            }
+        }
+
         private static void RecordOcrPerformance(long capture,long encode,long worker,long total)
         {
             // Deliberately log timings only. Do not save screen contents,
@@ -975,6 +1016,7 @@ namespace Win11Magnifier
                 {
                     try { if (!worker.HasExited) { worker.Kill(); worker.WaitForExit(1000); } } catch { }
                 }
+                if(mangaWorker!=null){workers.Remove(mangaWorker);mangaWorker.Dispose();mangaWorker=null;}
             }
             if (hook != IntPtr.Zero) { UnhookWindowsHookEx(hook); hook = IntPtr.Zero; }
             if (captureDelay != null) { captureDelay.Stop(); captureDelay.Dispose(); captureDelay = null; }
