@@ -64,11 +64,12 @@ namespace Win11Magnifier
         private bool hasMangaTap;
         internal void QueueMangaTap(Point at)
         {
-            if(disposed || !owner.MangaMode || !owner.CanMangaRead(at)) return;
+            if(disposed || !owner.MangaMode || busy) return;
+            Point source; if(!owner.TryMangaSource(at,out source))return;
             int now=Environment.TickCount;
             if(hasMangaTap && unchecked((uint)(now-lastMangaTapTicks))<350 && Math.Abs(at.X-lastMangaTap.X)<=28 && Math.Abs(at.Y-lastMangaTap.Y)<=28) return;
             hasMangaTap=true; lastMangaTap=at; lastMangaTapTicks=now;
-            owner.BeginInvoke((MethodInvoker)delegate { Point source; if(owner.TryMangaSource(at,out source)) StartManga(source); });
+            owner.BeginInvoke((MethodInvoker)delegate { StartManga(source); });
         }
         internal void CancelManga() { mangaGeneration++; mangaDown = null; SuspendHover(); }
         private bool outlineVisible;
@@ -814,7 +815,7 @@ namespace Win11Magnifier
                     int dx=Math.Max(0,Math.Max(a.Left-c.Right,c.Left-a.Right)),dy=Math.Max(0,Math.Max(a.Top-c.Bottom,c.Top-a.Bottom));
                     // Connect adjacent glyphs and closely spaced parallel columns,
                     // not the next distant speech group.
-                    if(dx>scale||dy>scale||dx+dy>scale)continue;
+                    if(dx>scale*2||dy>scale|| (dx>scale && dy>scale/3))continue;
                     Rectangle merged=Rectangle.Union(result,c);
                     if(merged.Width>Math.Min(w*2/3,scale*16)||merged.Height>Math.Min(h*2/3,scale*24))continue;
                     used[j]=true;selected.Add(c);result=merged;
@@ -855,7 +856,7 @@ namespace Win11Magnifier
                             Point local = new Point(mangaPoint.Value.X-clip.Left,mangaPoint.Value.Y-clip.Top);
                             Rectangle bubble = FindMangaBubble(bmp,local);
                             Rectangle cluster = FindMangaTextCluster(bmp,local);
-                            if (bubble.IsEmpty || (!cluster.IsEmpty && (long)bubble.Width*bubble.Height > (long)cluster.Width*cluster.Height*4)) bubble = cluster;
+                            if (bubble.IsEmpty) bubble = cluster;
                             if (bubble.IsEmpty) return "";
                             if (mangaRegion != null) mangaRegion(new Rectangle(clip.Left+bubble.X,clip.Top+bubble.Y,bubble.Width,bubble.Height));
                             using (Bitmap cropped = bmp.Clone(bubble, PixelFormat.Format32bppArgb)) cropped.Save(memory,ImageFormat.Png);
