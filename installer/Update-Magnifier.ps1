@@ -33,27 +33,62 @@ function Require-Administrator {
     exit $child.ExitCode
 }
 
-function Assert-ProgramsClosed {
+function Test-InstalledProcess($proc) {
+    if ([int]$proc.ProcessId -eq $PID) { return $false }
+    $path = [string]$proc.ExecutablePath
+    $cmd = [string]$proc.CommandLine
+    $reader = Join-Path $destination 'ScreenReaderAssist.exe'
+    if ($proc.Name -eq 'ScreenReaderAssist.exe') {
+        if (-not $path) { throw '読み上げプロセスの場所を確認できません。' }
+        return $path.Equals($reader, [StringComparison]::OrdinalIgnoreCase)
+    }
+    if ($proc.Name -notin @('powershell.exe','pwsh.exe')) { return $false }
+    if (-not $cmd) { return $false }
+    # Match the actual -File argument, never an arbitrary substring or all PowerShell processes.
+    $m = [regex]::Match($cmd, '(?i)(?:^|\s)-File\s+(?:"([^"]+)"|([^\s"]+))')
+    if (-not $m.Success) { return $false }
+    $script = if ($m.Groups[1].Success) {$m.Groups[1].Value} else {$m.Groups[2].Value}
+    foreach ($name in @('DedicatedMagnifier.ps1','RecognizeSelection.ps1')) {
+        $expected = Join-Path (Join-Path $destination 'magnifier') $name
+        if ($script.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Get-InstalledProcesses {
     if (-not (Test-Path -LiteralPath $destination)) { return }
-    try {
-        $processes = Get-CimInstance Win32_Process -Filter (
-            "Name='ScreenReaderAssist.exe' OR Name='powershell.exe' OR Name='pwsh.exe'"
-        )
-        foreach ($proc in $processes) {
-            $path = [string]$proc.ExecutablePath
-            $command = [string]$proc.CommandLine
-            $reader = $path.StartsWith(($destination + '\'), [StringComparison]::OrdinalIgnoreCase)
-            $viewer = $command.IndexOf('DedicatedMagnifier.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-                $command.IndexOf($destination, [StringComparison]::OrdinalIgnoreCase) -ge 0
-            if ($reader -or $viewer) {
-                throw '拡大鏡または読み上げアプリが起動しています。両方を終了してから「最新版に更新」を再実行してください。'
+    $processes = Get-CimInstance Win32_Process -Filter (
+        "Name='ScreenReaderAssist.exe' OR Name='powershell.exe' OR Name='pwsh.exe'"
+    ) -ErrorAction Stop
+    foreach ($proc in $processes) {
+        if (Test-InstalledProcess $proc) { $proc }
+    }
+}
+
+function Stop-InstalledPrograms {
+    $running = @(Get-InstalledProcesses)
+    if ($running.Count -eq 0) { return }
+    Write-Host '起動中の拡大鏡・読み上げを終了しています。'
+    foreach ($proc in $running) {
+        $p = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+        if ($p) { try { [void]$p.CloseMainWindow() } catch {} }
+    }
+    Start-Sleep -Seconds 2
+    # Re-query exact process identity before force closing the remaining processes.
+    # Repeat to catch an OCR child spawned while the magnifier was closing.
+    for ($attempt=0; $attempt -lt 3; $attempt++) {
+        $remaining = @(Get-InstalledProcesses)
+        if ($remaining.Count -eq 0) { return }
+        foreach ($proc in $remaining) {
+            $current = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $proc.ProcessId) -ErrorAction Stop
+            if ($current -and $current.CreationDate -eq $proc.CreationDate -and (Test-InstalledProcess $current)) {
+                Stop-Process -Id $current.ProcessId -Force -ErrorAction Stop
             }
         }
-    } catch [Microsoft.Management.Infrastructure.CimException] {
-        # Last-resort safe check if CIM is unavailable.
-        if (Get-Process -Name ScreenReaderAssist -ErrorAction SilentlyContinue) {
-            throw '読み上げアプリを終了してから更新してください。'
-        }
+        Start-Sleep -Milliseconds 500
+    }
+    if (@(Get-InstalledProcesses).Count -gt 0) {
+        throw '対象アプリを終了できなかったため、既存版を変更せず更新を中止しました。'
     }
 }
 
@@ -105,7 +140,6 @@ if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitPr
 if (-not $programFiles.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'CドライブのProgram Filesが見つかりません。Dドライブは使用しません。'
 }
-Assert-ProgramsClosed
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $headers = @{
@@ -175,11 +209,17 @@ try {
     $bundledVersion = (Get-Content -LiteralPath (Join-Path $unpacked 'version.txt') -Raw -Encoding ASCII).Trim()
     if ($bundledVersion -ne $newVersion) { throw 'ZIP内のバージョン情報が一致しません。' }
 
-    Assert-ProgramsClosed
     New-Item -ItemType Directory -Path $staging -Force | Out-Null
     Copy-Item -Path (Join-Path $unpacked '*') -Destination $staging -Recurse -Force
 
+    # Download and validate first so the user can keep using accessibility tools until ready.
+    Stop-InstalledPrograms
     if (Test-Path -LiteralPath $destination) {
+        $oldSettings = Join-Path $destination 'settings.ini'
+        if (Test-Path -LiteralPath $oldSettings -PathType Leaf) {
+            Copy-Item -LiteralPath $oldSettings -Destination (Join-Path $staging 'settings.ini') -Force
+        }
+        if (@(Get-InstalledProcesses).Count -gt 0) { throw '更新中にアプリが再起動されました。既存版を変更しません。' }
         Rename-Item -LiteralPath $destination -NewName (Split-Path -Leaf $backup)
         $oldRenamed = $true
     }
