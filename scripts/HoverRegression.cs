@@ -43,12 +43,15 @@ namespace Win11Magnifier {
                     SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
                     Check(drawer.Visible, "native F10 reopens from hidden");
                     Button plus = (Button)Field("plusButton").GetValue(viewer);
-                    Check(plus.Font.Size >= 44f,"large menu font");
+                    Check(plus.Font.Size >= 9f,"adaptive menu font");
+                    var grid=(TableLayoutPanel)controls.Controls[0];
+                    Check(!grid.AutoScroll && grid.ColumnCount==4,"non-scrolling four column menu");
+                    foreach(Control c in grid.Controls) Check(grid.ClientRectangle.Contains(c.Bounds),"menu tile inside grid: "+c.Name);
                     CheckBox manga = (CheckBox)Field("mangaToggle").GetValue(viewer);
                     manga.Checked=true;
-                    Check(viewer.MangaMode && manga.BackColor==Color.Yellow,"yellow manga mode");
+                    Check(viewer.MangaMode && manga.BackColor==Color.Yellow && manga.FlatAppearance.CheckedBackColor==Color.Yellow && manga.FlatAppearance.MouseOverBackColor==Color.Yellow,"persistent yellow manga mode");
                     manga.Checked=false;
-                    Check(!viewer.MangaMode,"manga mode off");
+                    Check(!viewer.MangaMode && manga.BackColor!=Color.Yellow && manga.FlatAppearance.CheckedBackColor!=Color.Yellow,"manga mode off");
                     plus.PerformClick();
                     Check(Math.Abs(viewer.DragStartZoom-3.0f)<0.001f,"real menu plus button changes zoom");
                     SendMessage(view.Handle,0x0104,new IntPtr((int)Keys.F10),IntPtr.Zero);
