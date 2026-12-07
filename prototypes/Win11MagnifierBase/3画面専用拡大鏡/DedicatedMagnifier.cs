@@ -701,6 +701,10 @@ namespace Win11Magnifier
         private readonly DrawerWindow drawerWindow;
         private Point drawerPosition;
         private readonly CheckBox pinDrawer;
+        private readonly CheckBox mangaToggle;
+        private Form mangaHighlight;
+        private Timer mangaHighlightTimer;
+        internal bool MangaMode { get { return mangaToggle != null && mangaToggle.Checked; } }
         private bool drawerPinned;
         private bool drawerOpen;
         private DrawerSide drawerSide = DrawerSide.Top;
@@ -1080,6 +1084,25 @@ namespace Win11Magnifier
             };
             bar.Controls.Add(pinDrawer);
             bar.Controls.SetChildIndex(pinDrawer, 0);
+            mangaToggle = new CheckBox();
+            mangaToggle.Appearance = Appearance.Button;
+            mangaToggle.Text = "漫画モード OFF";
+            mangaToggle.AutoSize = true;
+            mangaToggle.FlatStyle = FlatStyle.Flat;
+            mangaToggle.ForeColor = Color.White;
+            mangaToggle.BackColor = Color.FromArgb(42,64,91);
+            mangaToggle.UseVisualStyleBackColor = false;
+            mangaToggle.CheckedChanged += delegate {
+                mangaToggle.Text = mangaToggle.Checked ? "漫画モード ON" : "漫画モード OFF";
+                mangaToggle.BackColor = mangaToggle.Checked ? Color.Yellow : Color.FromArgb(42,64,91);
+                mangaToggle.ForeColor = mangaToggle.Checked ? Color.Black : Color.White;
+                if (globalOcr != null) globalOcr.CancelManga();
+                StopSpeaking();
+            };
+            readingBar.Controls.Add(mangaToggle);
+            readingBar.Controls.SetChildIndex(mangaToggle, 0);
+            EnlargeDrawer();
+
 
             // A focused mouse-clicked button should NOT keep the drawer open
             // forever. Only intentional keyboard navigation retains focus.
@@ -1340,12 +1363,81 @@ namespace Win11Magnifier
             if (maximize) WindowState = FormWindowState.Maximized;
         }
 
+        private void EnlargeDrawer()
+        {
+            // A single scrollable surface keeps every control reachable at 4x.
+            var rows = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true,
+                WrapContents = false, FlowDirection = FlowDirection.TopDown, BackColor = controlDrawer.BackColor };
+            foreach (Panel row in new Panel[] { bar, readingBar, speechBar, speechInputBar })
+            {
+                Control[] children = new Control[row.Controls.Count];
+                row.Controls.CopyTo(children, 0);
+                foreach (Control child in children)
+                {
+                    child.Dock = DockStyle.None;
+                    child.Margin = new Padding(12);
+                    child.Font = new Font("Meiryo", 44f, FontStyle.Bold);
+                    child.ForeColor = Color.White;
+                    child.Width = Math.Max(240, child.Width * 4);
+                    child.Height = Math.Max(100, child.Height * 4);
+                    if (child is Button || child is Label || child is CheckBox) child.AutoSize = true;
+                    if (child is CheckBox) child.MaximumSize = new Size(0,0);
+                    rows.Controls.Add(child);
+                }
+            }
+            stateLabel.Dock = DockStyle.None;
+            stateLabel.Font = new Font("Meiryo", 42f, FontStyle.Bold);
+            stateLabel.AutoSize = true;
+            rows.Controls.Add(stateLabel);
+            controlDrawer.Controls.Clear();
+            controlDrawer.Controls.Add(rows);
+        }
+
+        internal bool CanMangaRead(Point at)
+        {
+            if (!MangaMode || closing || IsDisposed) return false;
+            IntPtr hit = WinMagApi.WindowFromPoint(at);
+            if (hit == IntPtr.Zero) return false;
+            IntPtr root = WinMagApi.GetAncestor(hit, 2);
+            return root != Handle && (!drawerWindow.IsHandleCreated || root != drawerWindow.Handle)
+                && (largeControlsWindow == null || !largeControlsWindow.IsHandleCreated || root != largeControlsWindow.Handle);
+        }
+
+        internal void ClearMangaHighlight()
+        {
+            if (mangaHighlightTimer != null) { mangaHighlightTimer.Stop(); mangaHighlightTimer.Dispose(); mangaHighlightTimer = null; }
+            if (mangaHighlight != null) { mangaHighlight.Close(); mangaHighlight.Dispose(); mangaHighlight = null; }
+        }
+
+        internal void SpeakManga(string text, Rectangle region)
+        {
+            ClearMangaHighlight();
+            if (!MangaMode || String.IsNullOrWhiteSpace(text)) { ReportOcrStatus("吹き出しの文字を認識できませんでした。"); return; }
+            SpeakRecognizedText(text);
+            if (speechSynth == null) return;
+            mangaHighlight = new MangaHighlightWindow();
+            mangaHighlight.Bounds = region;
+            mangaHighlight.Show();
+            mangaHighlightTimer = new Timer { Interval = 100 };
+            mangaHighlightTimer.Tick += delegate {
+                if (!MangaMode || speechSynth == null || speechSynth.State == SynthesizerState.Ready) ClearMangaHighlight();
+            };
+            mangaHighlightTimer.Start();
+        }
+
+        private sealed class MangaHighlightWindow : Form
+        {
+            public MangaHighlightWindow() { FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual; BackColor = Color.DeepSkyBlue; Opacity = 0.22; TopMost = true; }
+            protected override bool ShowWithoutActivation { get { return true; } }
+            protected override CreateParams CreateParams { get { var cp=base.CreateParams; cp.ExStyle |= 0x080000A0; return cp; } }
+        }
+
         private void LayoutDrawer()
         {
             if (controlDrawer == null || controlDrawer.IsDisposed) return;
-            int width = Math.Min(1020, Math.Max(1, ClientSize.Width));
-            controlDrawer.Size = new Size(width,
-                bar.Height + readingBar.Height + speechBar.Height + speechInputBar.Height + stateLabel.Height);
+            int width = Math.Max(1, ClientSize.Width);
+            controlDrawer.Size = new Size(width, Math.Max(1, ClientSize.Height * 4 / 5));
             // Recalculate physical coordinates when DPI, Snap or display bounds change.
             if (!drawerOpen && !drawerMoving)
             {
@@ -1733,7 +1825,7 @@ namespace Win11Magnifier
 
         internal bool CanHoverRead(Point at)
         {
-            if (closing || IsDisposed || voicePreviewActive || IsPreviewHookGestureActive) return false;
+            if (MangaMode || closing || IsDisposed || voicePreviewActive || IsPreviewHookGestureActive) return false;
             if (speechSynth == null || (!hoverSpeaking && speechSynth.State != SynthesizerState.Ready)) return false;
             IntPtr hit = WinMagApi.WindowFromPoint(at);
             if (hit == IntPtr.Zero) return false;
@@ -1881,6 +1973,7 @@ namespace Win11Magnifier
 
         private void StopSpeaking()
         {
+            ClearMangaHighlight();
             if (globalOcr != null) globalOcr.SuspendHover();
             hoverSpeaking = false;
             if (speechSynth == null) return;
@@ -2249,6 +2342,7 @@ namespace Win11Magnifier
             }
             catch (Exception) { } // Shutdown must remain failure-safe.
             closing = true;
+            ClearMangaHighlight();
             if (globalOcr != null)
             {
                 globalOcr.Dispose();
