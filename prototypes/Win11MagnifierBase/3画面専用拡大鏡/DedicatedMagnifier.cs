@@ -1368,33 +1368,60 @@ namespace Win11Magnifier
 
         private void EnlargeDrawer()
         {
-            // A single scrollable surface keeps every control reachable at 4x.
-            var rows = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true,
-                WrapContents = false, FlowDirection = FlowDirection.TopDown, BackColor = controlDrawer.BackColor };
-            foreach (Panel row in new Panel[] { bar, readingBar, speechBar, speechInputBar })
-            {
-                Control[] children = new Control[row.Controls.Count];
-                row.Controls.CopyTo(children, 0);
-                foreach (Control child in children)
-                {
-                    child.Dock = DockStyle.None;
-                    child.Margin = new Padding(12);
-                    child.Font = new Font("Meiryo", 44f, FontStyle.Bold);
-                    child.ForeColor = Color.White;
-                    child.Width = Math.Max(240, child.Width * 4);
-                    child.Height = Math.Max(100, child.Height * 4);
-                    if (child is Button || child is Label || child is CheckBox) child.AutoSize = true;
-                    if (child is CheckBox) child.MaximumSize = new Size(0,0);
-                    rows.Controls.Add(child);
+            var grid = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = false,
+                ColumnCount = 4, RowCount = 7, Padding = new Padding(8), BackColor = controlDrawer.BackColor };
+            for (int i=0;i<4;i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,25));
+            for (int i=0;i<7;i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent,100f/7));
+            Control[] top = new Control[bar.Controls.Count]; bar.Controls.CopyTo(top,0);
+            Control[] voice = new Control[speechBar.Controls.Count]; speechBar.Controls.CopyTo(voice,0);
+            // Explicit placement: manga is always the first large tile.
+            mangaToggle.Text = "漫画モード OFF";
+            pinDrawer.Text = "メニュー固定";
+            dragToggle.Text = "ドラッグ拡大";
+            dragVoiceToggle.Text = "2回目：速度";
+            globalOcrToggle.Text = "Alt右：範囲読上";
+            altLeftToggle.Text = "Alt左：範囲読上";
+            hoverToggle.Text = "自動読み上げ";
+            Action<Control,int,int,int> put = delegate(Control c,int x,int y,int span) {
+                c.Dock=DockStyle.Fill; c.AutoSize=false; c.Margin=new Padding(5);
+                c.MinimumSize=Size.Empty; c.MaximumSize=Size.Empty; c.ForeColor=Color.White;
+                if(c is Label) { ((Label)c).TextAlign=ContentAlignment.MiddleCenter; ((Label)c).AutoEllipsis=true; }
+                if(c is CheckBox) {
+                    var toggle=(CheckBox)c; toggle.Appearance=Appearance.Button;
+                    toggle.TextAlign=ContentAlignment.MiddleCenter; toggle.FlatStyle=FlatStyle.Flat;
+                    toggle.UseVisualStyleBackColor=false;
+                    Action paint=delegate{
+                        Color bg=toggle.Checked?Color.Yellow:Color.FromArgb(42,64,91);
+                        toggle.BackColor=bg; toggle.ForeColor=toggle.Checked?Color.Black:Color.White;
+                        toggle.FlatAppearance.CheckedBackColor=bg;
+                        toggle.FlatAppearance.MouseOverBackColor=bg;
+                        toggle.FlatAppearance.MouseDownBackColor=bg;
+                    };
+                    toggle.CheckedChanged+=delegate{paint();}; paint();
                 }
+                grid.Controls.Add(c,x,y); if(span>1)grid.SetColumnSpan(c,span);
+            };
+            put(mangaToggle,0,0,2); put(hoverToggle,2,0,1); put(pinDrawer,3,0,1);
+            put(minusButton,0,1,1); put(zoomLabel,1,1,1); put(plusButton,2,1,1); put(holdButton,3,1,1);
+            put(voice[1],0,2,1); put(voiceRateLabel,1,2,1); put(voice[3],2,2,1); put(stopSpeakButton,3,2,1);
+            put(globalOcrToggle,0,3,1); put(altLeftToggle,1,3,1); put(dragToggle,2,3,1); put(dragVoiceToggle,3,3,1);
+            put(displaySelector,0,4,1); put(maximizeButton,1,4,1);
+            foreach(Control c in top) {
+                if(c.Text=="操作を大きく表示"){c.Text="詳細操作";put(c,2,4,1);}
+                else if(c.Text=="描画を再初期化"){c.Text="描画を再初期化";put(c,3,4,1);}
             }
-            stateLabel.Dock = DockStyle.None;
-            stateLabel.Font = new Font("Meiryo", 42f, FontStyle.Bold);
-            stateLabel.AutoSize = true;
-            rows.Controls.Add(stateLabel);
-            rows.Controls.SetChildIndex(mangaToggle, 1);
-            controlDrawer.Controls.Clear();
-            controlDrawer.Controls.Add(rows);
+            speechText.Multiline=true; speechText.BackColor=Color.White;
+            put(speechText,0,5,3); speechText.ForeColor=Color.Black; put(speakButton,3,5,1);
+            put(voiceStatusLabel,0,6,2); put(stateLabel,2,6,2);
+            controlDrawer.Controls.Clear(); controlDrawer.Controls.Add(grid);
+            Action resize=delegate {
+                float size=Math.Max(7f,Math.Min(36f,Math.Min(grid.ClientSize.Width/60f,grid.ClientSize.Height/25f)));
+                foreach(Control c in grid.Controls) {
+                    float pt=(c==stateLabel||c==voiceStatusLabel)?size*0.55f:size;
+                    if(c.Font.Size!=pt){c.Font=new Font("Meiryo",pt,FontStyle.Bold);}
+                }
+            };
+            grid.SizeChanged+=delegate{resize();}; resize();
         }
 
         internal bool CanMangaRead(Point at)
@@ -1468,7 +1495,7 @@ namespace Win11Magnifier
         {
             if (controlDrawer == null || controlDrawer.IsDisposed) return;
             int width = Math.Max(1, ClientSize.Width);
-            controlDrawer.Size = new Size(width, Math.Max(1, ClientSize.Height * 4 / 5));
+            controlDrawer.Size = new Size(width, Math.Max(1, ClientSize.Height));
             // Recalculate physical coordinates when DPI, Snap or display bounds change.
             if (!drawerOpen && !drawerMoving)
             {
